@@ -1066,7 +1066,8 @@ inline void cpu_silu_elementwise_mul(float* out, const float* gate, const float*
 // q_dim and k_dim may differ when using GQA (grouped query attention).
 // freqs[j] = 1 / theta^(2j / head_dim), length = head_dim/2
 inline void cpu_rope_apply(float* q, float* k, int q_dim, int k_dim, int head_dim,
-                           int pos, const float* freqs) {
+                           int pos, const float* freqs, int rotary_dim = 0) {
+    int rot = (rotary_dim > 0 && rotary_dim < head_dim) ? rotary_dim : head_dim;
     int q_heads = q_dim / head_dim;
     int k_heads = k_dim / head_dim;
 
@@ -1076,7 +1077,7 @@ inline void cpu_rope_apply(float* q, float* k, int q_dim, int k_dim, int head_di
     #endif
     for (int h = 0; h < q_heads; h++) {
         float* qh = q + h * head_dim;
-        for (int i = 0; i < head_dim; i += 2) {
+        for (int i = 0; i < rot; i += 2) {
             float angle = pos * freqs[i / 2];
             float cos_val = cosf(angle);
             float sin_val = sinf(angle);
@@ -1093,7 +1094,7 @@ inline void cpu_rope_apply(float* q, float* k, int q_dim, int k_dim, int head_di
     #endif
     for (int h = 0; h < k_heads; h++) {
         float* kh = k + h * head_dim;
-        for (int i = 0; i < head_dim; i += 2) {
+        for (int i = 0; i < rot; i += 2) {
             float angle = pos * freqs[i / 2];
             float cos_val = cosf(angle);
             float sin_val = sinf(angle);
@@ -1118,9 +1119,14 @@ inline void cpu_rope(float* q, float* k, int q_dim, int k_dim, int head_dim, int
 // Rotary positional embeddings (RoPE) - neox/halved style (Qwen, GPT-NeoX)
 // Pairs elements at distance head_dim/2: (0, head_dim/2), (1, head_dim/2+1), ...
 // freqs[i] = 1 / theta^(2i / head_dim), length = head_dim/2
+// rotary_dim < head_dim enables partial rotary (Qwen3.5: rotate only the
+// first rotary_dim dims, pairing (i, i + rotary_dim/2) within that block;
+// remaining dims pass through unrotated).  freqs must have rotary_dim/2
+// entries computed with rope_dim = rotary_dim.
 inline void cpu_rope_neox_apply(float* q, float* k, int q_dim, int k_dim, int head_dim,
-                                int pos, const float* freqs) {
-    int half_dim = head_dim / 2;
+                                int pos, const float* freqs, int rotary_dim = 0) {
+    int rot = (rotary_dim > 0 && rotary_dim < head_dim) ? rotary_dim : head_dim;
+    int half_dim = rot / 2;
 
     // Apply to query
     int q_heads = q_dim / head_dim;
@@ -1311,7 +1317,8 @@ struct Compute {
     // avoid recomputing the frequency table on every token.  theta is still
     // required for the CUDA path which computes freqs on the device.
     void rope(float* q, float* k, int q_dim, int k_dim, int head_dim, int pos,
-              float theta, const float* precomputed_freqs = nullptr, bool neox = false) {
+              float theta, const float* precomputed_freqs = nullptr, bool neox = false,
+              int rotary_dim = 0) {
 #ifdef LLM_USE_CUDA
         if (backend == Backend::CUDA) {
             cuda_rope(q, k, q_dim, k_dim, head_dim, pos, theta);
@@ -1320,9 +1327,11 @@ struct Compute {
 #endif
         if (precomputed_freqs) {
             if (neox) {
-                cpu_rope_neox_apply(q, k, q_dim, k_dim, head_dim, pos, precomputed_freqs);
+                cpu_rope_neox_apply(q, k, q_dim, k_dim, head_dim, pos,
+                                    precomputed_freqs, rotary_dim);
             } else {
-                cpu_rope_apply(q, k, q_dim, k_dim, head_dim, pos, precomputed_freqs);
+                cpu_rope_apply(q, k, q_dim, k_dim, head_dim, pos,
+                               precomputed_freqs, rotary_dim);
             }
         } else {
             if (neox) {
