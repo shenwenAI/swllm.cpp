@@ -1093,15 +1093,21 @@ private:
         }
     }
 
+    // Default conversation context when no -c is given: models advertising a
+    // longer window are auto-capped to this (raise deliberately; KV cache
+    // memory scales linearly with it)
+    static constexpr int DEFAULT_CONTEXT_CAP = 16384;
+
     void apply_context_override(int context_override) {
         if (context_override > 0 && context_override < config.max_seq_len) {
             fprintf(stderr, "Context length capped: %d -> %d\n",
                     config.max_seq_len, context_override);
             config.max_seq_len = context_override;
-        } else if (context_override == 0 && config.max_seq_len > 8192) {
+        } else if (context_override == 0 &&
+                   config.max_seq_len > DEFAULT_CONTEXT_CAP) {
             fprintf(stderr, "Context length auto-capped: %d -> %d (use -c to override)\n",
-                    config.max_seq_len, 4096);
-            config.max_seq_len = 4096;
+                    config.max_seq_len, DEFAULT_CONTEXT_CAP);
+            config.max_seq_len = DEFAULT_CONTEXT_CAP;
         }
     }
 
