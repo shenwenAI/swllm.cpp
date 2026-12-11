@@ -515,15 +515,21 @@ struct QuantWeight {
 enum class Backend {
     CPU,
     CUDA,
+    SYCL,
 };
 
 inline const char* backend_name(Backend b) {
     switch (b) {
         case Backend::CPU: return "CPU";
         case Backend::CUDA: return "CUDA";
+        case Backend::SYCL: return "SYCL";
     }
     return "unknown";
 }
+
+#ifdef LLM_USE_SYCL
+#include "sycl_kernels.hpp"
+#endif
 
 // ---- CPU math operations ----
 
@@ -1217,6 +1223,14 @@ struct Compute {
     // since the CUDA kernels currently expect float* inputs.
     void matmul_transposed_q(float* out, const float* x,
                              const QuantWeight& w, int N, int K) {
+#ifdef LLM_USE_SYCL
+        // GPU GEMV with device-resident weights; falls through to the CPU
+        // fused kernels when offload is unsupported, unprofitable, or failed.
+        if (backend == Backend::SYCL &&
+            sycl_matmul_gemv(out, x, w.data, static_cast<int>(w.type), N, K)) {
+            return;
+        }
+#endif
 #ifdef LLM_USE_CUDA
         if (backend == Backend::CUDA) {
             if (w.type == GGML_TYPE_F32) {

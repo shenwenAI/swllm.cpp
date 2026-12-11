@@ -64,3 +64,4 @@ htmlcov/
 ```
 # Model weights
 *.gguf
+build-*/
