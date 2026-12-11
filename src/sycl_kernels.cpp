@@ -135,7 +135,7 @@ bool sycl_matmul_supported(int ggml_type, int N, int K) {
     if (!g_queue) return false;
     // GEMV offload only pays off for substantial work; small projections
     // (e.g. n_heads=16 beta/alpha) stay on the CPU.
-    if ((int64_t)N * K < 64 * 1024) return false;
+    if ((int64_t)N * K < 4 * 1024 * 1024) return false;
     switch (ggml_type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
