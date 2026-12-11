@@ -729,49 +729,71 @@ private:
                 gguf.get_i64(arch + ".ssm.conv_kernel", 0));
 
             // Fallbacks for conversions that omit the linear_* keys (e.g.
-            // unsloth qwen35 GGUFs): derive from ssm.* metadata.
-            //   ssm.group_count  = number of v heads
-            //   ssm.inner_size   = value_dim (n_v_heads * head_v_dim)
-            //   ssm.state_size   = per-head dim (k and v both 128 in Qwen3.5)
+            // unsloth qwen35 GGUFs).  Derive from ACTUAL TENSOR SHAPES:
+            // metadata keys are ambiguous (in 9B, ssm.group_count=16 is the
+            // number of KEY heads while time_step_rank/ssm_a length = 32 is
+            // the number of VALUE heads; in 0.8B they coincidentally match).
+            auto tensor_rows = [&](const char* name) -> int64_t {
+                auto it = gguf.tensors.find(name);
+                if (it != gguf.tensors.end() && it->second.n_dims >= 2)
+                    return static_cast<int64_t>(it->second.dims[1]);
+                return 0;
+            };
+            auto tensor_len = [&](const char* name) -> int64_t {
+                auto it = gguf.tensors.find(name);
+                if (it != gguf.tensors.end() && it->second.n_dims >= 1)
+                    return static_cast<int64_t>(it->second.dims[0]);
+                return 0;
+            };
             int ssm_group = static_cast<int>(
                 gguf.get_i64(arch + ".ssm.group_count", 0));
             int ssm_state = static_cast<int>(
                 gguf.get_i64(arch + ".ssm.state_size", 0));
-            int ssm_inner = static_cast<int>(
-                gguf.get_i64(arch + ".ssm.inner_size", 0));
-            if (config.linear_num_value_heads <= 0 && ssm_group > 0) {
-                config.linear_num_value_heads = ssm_group;
-            }
+
+            // head_v_dim == ssm_norm length (per-head gated norm)
             if (config.linear_value_head_dim <= 0) {
-                if (ssm_inner > 0 && config.linear_num_value_heads > 0) {
-                    config.linear_value_head_dim =
-                        ssm_inner / config.linear_num_value_heads;
-                } else if (ssm_state > 0) {
-                    config.linear_value_head_dim = ssm_state;
-                }
+                int64_t nv = tensor_len("blk.0.ssm_norm.weight");
+                config.linear_value_head_dim =
+                    nv > 0 ? static_cast<int>(nv) : ssm_state;
             }
+            // num_v_heads == len(ssm_a) == in_proj_a/b output rows
+            if (config.linear_num_value_heads <= 0) {
+                int64_t na = tensor_len("blk.0.ssm_a");
+                if (na <= 0) {
+                    na = tensor_rows("blk.0.ssm_alpha.weight");
+                }
+                if (na <= 0) {
+                    na = gguf.get_i64(arch + ".ssm.time_step_rank", 0);
+                }
+                config.linear_num_value_heads = static_cast<int>(na);
+            }
+            // head_k_dim: state_size, else same as head_v_dim
             if (config.linear_key_head_dim <= 0) {
                 config.linear_key_head_dim = ssm_state > 0
                     ? ssm_state : config.linear_value_head_dim;
             }
+            // num_k_heads from attn_qkv rows: rows = 2*key_dim + value_dim
             if (config.linear_num_key_heads <= 0 &&
                 config.linear_key_head_dim > 0 &&
-                config.linear_value_head_dim > 0) {
-                // Derive from attn_qkv rows: rows = 2*key_dim + value_dim
-                int n_k = config.linear_num_value_heads;
-                auto it = gguf.tensors.find("blk.0.attn_qkv.weight");
-                int vdim = config.linear_num_value_heads *
-                           config.linear_value_head_dim;
-                if (it != gguf.tensors.end() && it->second.n_dims >= 2 &&
-                    it->second.dims[1] > static_cast<uint64_t>(vdim)) {
-                    int64_t rows = static_cast<int64_t>(it->second.dims[1]);
-                    n_k = static_cast<int>(
-                        (rows - vdim) / 2 / config.linear_key_head_dim);
+                config.linear_value_head_dim > 0 &&
+                config.linear_num_value_heads > 0) {
+                int64_t vdim = static_cast<int64_t>(
+                    config.linear_num_value_heads) *
+                    config.linear_value_head_dim;
+                int64_t rows = tensor_rows("blk.0.attn_qkv.weight");
+                if (rows > vdim) {
+                    int64_t key_dim = (rows - vdim) / 2;
+                    config.linear_num_key_heads = static_cast<int>(
+                        key_dim / config.linear_key_head_dim);
+                } else if (ssm_group > 0) {
+                    config.linear_num_key_heads = ssm_group;
                 }
-                if (n_k > 0) config.linear_num_key_heads = n_k;
             }
-            if (config.linear_conv_kernel_dim <= 0 && ssm_group > 0) {
-                config.linear_conv_kernel_dim = 4;  // Qwen3.5 default
+            if (config.linear_conv_kernel_dim <= 0) {
+                // ssm_conv1d.weight dims = [conv_width, channels]
+                int64_t cw = tensor_len("blk.0.ssm_conv1d.weight");
+                config.linear_conv_kernel_dim = cw > 0
+                    ? static_cast<int>(cw) : 4;  // Qwen3.5 default
             }
         }
 
@@ -915,6 +937,9 @@ private:
             // attn_q.weight with rows interleaved per head:
             //   head h -> [q rows (head_dim), gate rows (head_dim)]
             // Split into pure query rows and a separate gate weight.
+            // The split copies WHOLE output rows, which are self-contained
+            // (each row = dim elements = dim/block_size quant blocks), so it
+            // works for F32/F16/BF16 and all block-quantized types alike.
             if (!is_linear && weights.layers[l].wq.valid()) {
                 auto qit = gguf.tensors.find(prefix + "attn_q.weight");
                 if (qit != gguf.tensors.end()) {
@@ -922,14 +947,13 @@ private:
                     int64_t want = static_cast<int64_t>(n_heads) * head_dim;
                     int64_t rows = qinfo.n_dims >= 2
                                        ? static_cast<int64_t>(qinfo.dims[1]) : 0;
-                    size_t esz = ggml_type_size(qinfo.type);
-                    bool native = qinfo.type == GGML_TYPE_F32 ||
-                                  qinfo.type == GGML_TYPE_F16 ||
-                                  qinfo.type == GGML_TYPE_BF16;
-                    if (rows == 2 * want && esz > 0 && native) {
+                    size_t blk = ggml_block_size(qinfo.type);
+                    size_t bsz = ggml_type_size(qinfo.type);  // bytes / block
+                    if (rows == 2 * want && blk > 0 && bsz > 0 &&
+                        (size_t)dim % blk == 0) {
                         const uint8_t* src = static_cast<const uint8_t*>(
                             gguf.get_tensor_data(prefix + "attn_q.weight"));
-                        size_t row_bytes = static_cast<size_t>(dim) * esz;
+                        size_t row_bytes = static_cast<size_t>(dim / blk) * bsz;
                         size_t head_bytes = static_cast<size_t>(head_dim) * row_bytes;
                         byte_storage.emplace_back(
                             static_cast<size_t>(want) * row_bytes);
@@ -947,9 +971,10 @@ private:
                         weights.layers[l].wq_gate = {gdst, qinfo.type};
                     } else if (rows == 2 * want) {
                         fprintf(stderr,
-                            "Error: fused Q+gate attn_q for '%s' type %d "
-                            "not supported (needs F32/F16/BF16)\n",
-                            prefix.c_str(), static_cast<int>(qinfo.type));
+                            "Error: fused Q+gate attn_q for '%s' type %d has "
+                            "incompatible dim=%d block=%zu\n",
+                            prefix.c_str(), static_cast<int>(qinfo.type),
+                            dim, blk);
                         return false;
                     }
                 }
