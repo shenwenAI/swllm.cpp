@@ -458,6 +458,47 @@ __global__ void gemv_q6_k_kernel(float* __restrict__ out, const float* __restric
     if (threadIdx.x == 0) out[row] = acc;
 }
 
+
+// Q5_K: 176B/256elems {d,dmin f16; scales[12]; qh[32]; ql nibbles[128]}.
+// Element e: sub=e/32 (q4_K packed scales); nibble from ql[e/2] (low=e even).
+// +16 bit: qh[l=e&31] & ((1|2<<(e/5&1)) << ((e/64)*2)).
+// Lane owns e=lane*8..+7: sub/jj/hi constant across the 8.
+__global__ void gemv_q5_k_kernel(float* __restrict__ out, const float* __restrict__ x,
+                                 const uint8_t* __restrict__ w, int N, int K) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+    const int nb = K / 256;
+    const uint8_t* wrow = w + (size_t)row * nb * 176;
+    const int e0 = threadIdx.x * 8;
+    const int sub = e0 / 32, jj = e0 / 64, hi = (e0 / 32) & 1;
+    const unsigned mask = ((hi ? 2u : 1u)) << (jj * 2);
+    const int l0 = e0 & 31;
+    float acc = 0.0f;
+    for (int p = 0; p < nb; p++) {
+        const uint8_t* blk = wrow + (size_t)p * 176;
+        const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
+        const float dm = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 2));
+        float d1, m1;
+        q4k_sc_min(blk + 4, sub, d, dm, d1, m1);
+        const uint8_t* qs = blk + 48;   // ql
+        const uint8_t* qh = blk + 16;
+        const float* xb = x + (size_t)p * 256 + e0;
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const uint8_t b = qs[(e0 + i) >> 1];
+            const int l = l0 + i;
+            const int q_lo = (b & 0xF) + ((qh[l] & mask) ? 16 : 0);
+            const int q_hi = (b >> 4)  + ((qh[l + 1] & mask) ? 16 : 0);
+            acc += (d1 * (float)q_lo - m1) * xb[i];
+            acc += (d1 * (float)q_hi - m1) * xb[i + 1];
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (threadIdx.x == 0) out[row] = acc;
+}
+
 // ---------- public API ----------
 
 bool sycl_backend_init() {
@@ -513,6 +554,7 @@ void sy_gemv(void* out, const float* x, const void* w, int type, int N, int K) {
     if (type == GGML_TYPE_Q8_0) { gemv_q8_0_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
     if (type == GGML_TYPE_Q4_K) { gemv_q4_k_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
     if (type == GGML_TYPE_Q6_K) { gemv_q6_k_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
+    if (type == GGML_TYPE_Q5_K) { gemv_q5_k_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
     if (type == GGML_TYPE_F32)
         gemv_kernel<0><<<grd, blk>>>((float*)out, x, w, N, K);
     else if (type == GGML_TYPE_BF16)
