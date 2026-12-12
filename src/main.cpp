@@ -79,11 +79,7 @@ static std::string get_cpu_name() {
 static void print_hardware_info() {
     fprintf(stderr, "CPU:  %s\n", get_cpu_name().c_str());
 #ifdef LLM_USE_SYCL
-    if (sycl_backend_init()) {
-        fprintf(stderr, "GPU:  %s (SYCL)\n", sycl_device_name());
-    } else {
-        fprintf(stderr, "GPU:  (no SYCL GPU device found)\n");
-    }
+    sycl_print_gpu_info();
 #elif defined(LLM_USE_CUDA)
     cuda_print_gpu_info();
 #else

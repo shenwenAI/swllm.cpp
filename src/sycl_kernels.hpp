@@ -25,6 +25,10 @@ bool sycl_ready();
 // Human-readable device name (static buffer, "" when not ready).
 const char* sycl_device_name();
 
+// Print GPU model + memory + compute units + driver to stderr, matching the
+// CUDA backend's cuda_print_gpu_info() format.
+void sycl_print_gpu_info();
+
 // True when a GEMV of this GGML weight type and shape is a good candidate
 // for GPU offload (supported type, device ready, work large enough).
 bool sycl_matmul_supported(int ggml_type, int N, int K);

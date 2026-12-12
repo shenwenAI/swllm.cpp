@@ -6,10 +6,16 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "gguf.h"
 
@@ -22,6 +28,10 @@ size_t g_x_cap = 0;          // in floats
 size_t g_out_cap = 0;        // in floats
 std::unordered_map<const void*, void*> g_weight_cache;
 std::string g_dev_name;
+std::string g_dev_driver;
+unsigned g_dev_units = 0;
+unsigned long long g_dev_mem_mb = 0;
+bool g_dev_is_cpu = false;
 std::mutex g_mutex;
 
 inline float bf16_bits_to_f32(uint16_t v) {
@@ -109,27 +119,92 @@ void launch_gemv(int N, int K, const WT* w, DEQ deq, const float* x_host,
     g_queue->wait_and_throw();
 }
 
+// RAII: some oneAPI installs ship extra Level Zero adapters (e.g. a stray
+// XRT / Xilinx runtime) that print vendor build banners to stdout/stderr
+// during device enumeration.  Silence stdio while adapters probe; restore
+// in the destructor on every exit path, including exceptions.
+struct SilentStdio {
+    int saved_out = -1, saved_err = -1;
+    SilentStdio() {
+#ifndef _WIN32
+        fflush(stdout);
+        fflush(stderr);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            saved_out = dup(STDOUT_FILENO);
+            saved_err = dup(STDERR_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+#endif
+    }
+    ~SilentStdio() {
+#ifndef _WIN32
+        if (saved_out >= 0) {
+            dup2(saved_out, STDOUT_FILENO);
+            dup2(saved_err, STDERR_FILENO);
+            close(saved_out);
+            close(saved_err);
+        }
+#endif
+    }
+    SilentStdio(const SilentStdio&) = delete;
+    SilentStdio& operator=(const SilentStdio&) = delete;
+};
+
 }  // namespace
 
 bool sycl_backend_init() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_queue) return true;
-    try {
-        sycl::device dev(sycl::gpu_selector_v);
-        // In-order queue: memcpy/parallel_for/memcpy run in submission order.
-        g_queue = new sycl::queue(dev, sycl::property::queue::in_order());
-        g_dev_name = dev.get_info<sycl::info::device::name>();
-        return true;
-    } catch (const sycl::exception& e) {
-        fprintf(stderr, "SYCL: no usable GPU device (%s)\n", e.what());
-        g_queue = nullptr;
+    std::string err;
+    {
+        SilentStdio silence;
+        try {
+            sycl::device dev(sycl::gpu_selector_v);
+            // In-order queue: memcpy/parallel_for/memcpy run in submission order.
+            g_queue = new sycl::queue(dev, sycl::property::queue::in_order());
+            g_dev_name = dev.get_info<sycl::info::device::name>();
+            g_dev_is_cpu = dev.is_cpu();
+            try { g_dev_driver = dev.get_info<sycl::info::device::driver_version>(); }
+            catch (...) { g_dev_driver = "?"; }
+            try { g_dev_units = dev.get_info<sycl::info::device::max_compute_units>(); }
+            catch (...) { g_dev_units = 0; }
+            try {
+                auto total = dev.get_info<sycl::info::device::global_mem_size>();
+                g_dev_mem_mb = total / (1024ull * 1024ull);
+            } catch (...) {
+                g_dev_mem_mb = 0;   // deprecated/unsupported on some runtimes
+            }
+        } catch (const sycl::exception& e) {
+            err = e.what();
+            g_queue = nullptr;
+        }
+    }  // stdio restored here
+    if (!g_queue) {
+        fprintf(stderr, "SYCL: no usable GPU device (%s)\n", err.c_str());
         return false;
     }
+    return true;
 }
 
 bool sycl_ready() { return g_queue != nullptr; }
 
 const char* sycl_device_name() { return g_dev_name.c_str(); }
+
+void sycl_print_gpu_info() {
+    if (!g_queue && !sycl_backend_init()) {
+        fprintf(stderr, "GPU:  (none detected)\n");
+        return;
+    }
+    fprintf(stderr, "GPU:  %s (SYCL", g_dev_name.c_str());
+    if (g_dev_is_cpu) fprintf(stderr, ", CPU device");
+    if (g_dev_mem_mb) fprintf(stderr, ", %llu MB", g_dev_mem_mb);
+    if (g_dev_units) fprintf(stderr, ", %u CUs", g_dev_units);
+    if (!g_dev_driver.empty()) fprintf(stderr, ", driver %s", g_dev_driver.c_str());
+    fprintf(stderr, ")\n");
+}
 
 bool sycl_matmul_supported(int ggml_type, int N, int K) {
     if (!g_queue) return false;
