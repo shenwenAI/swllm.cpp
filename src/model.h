@@ -231,7 +231,13 @@ public:
     // (attention dot products, GDN recurrence) keep full parallelism.
     inline int region_threads() const {
 #ifdef LLM_USE_OPENMP
-        return compute.backend == Backend::CPU ? omp_get_max_threads() : 1;
+        // GPU backends: device calls serialize on a mutex, and spinning
+        // teams on small per-head loops cost more than they save.
+        // CPU backend: GEMV/norm loops are bandwidth-bound; beyond ~16
+        // threads OpenMP team overhead dominates on big (96-core) hosts.
+        if (compute.backend != Backend::CPU) return 1;
+        int t = omp_get_max_threads();
+        return t > 16 ? 16 : (t > 1 ? t : 1);
 #else
         return 1;
 #endif
@@ -786,7 +792,7 @@ public:
                 //    c at offset c * conv_width)
                 if (ls.conv_width > 0 && lw.ssm_conv1d_data) {
 #ifdef LLM_USE_OPENMP
-                    #pragma omp parallel for schedule(static)
+                    #pragma omp parallel for schedule(static) num_threads(region_threads())
 #endif
                     for (int d = 0; d < qkv_dim; d++) {
                         float* cs = ls.channel_conv(d);
@@ -823,7 +829,7 @@ public:
                 const float qs = 1.0f / sqrtf(static_cast<float>(k_hd));
                 // Heads own disjoint state slabs and pred/y slices -> parallel
 #ifdef LLM_USE_OPENMP
-                #pragma omp parallel for schedule(static)
+                #pragma omp parallel for schedule(static) num_threads(region_threads())
 #endif
                 for (int h = 0; h < n_v_heads; h++) {
                     float* S = ls.head_state(h);
@@ -882,7 +888,7 @@ public:
                 {
                     float eps = config.rms_norm_eps;
 #ifdef LLM_USE_OPENMP
-                    #pragma omp parallel for schedule(static)
+                    #pragma omp parallel for schedule(static) num_threads(region_threads())
 #endif
                     for (int h = 0; h < n_v_heads; h++) {
                         float* yh = gdn_y.data() + h * v_hd;
