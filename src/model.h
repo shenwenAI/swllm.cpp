@@ -224,6 +224,19 @@ public:
 
     explicit Model(Backend backend) : compute(backend) {}
 
+    // Thread count for OpenMP regions whose loop bodies call compute.*
+    // (rmsnorm/softmax on the CUDA/SYCL backends take a global device
+    // mutex; 96 spinning worker threads fighting that mutex made CUDA
+    // decode 27x SLOWER than single-threaded on A100). Pure-CPU loops
+    // (attention dot products, GDN recurrence) keep full parallelism.
+    inline int region_threads() const {
+#ifdef LLM_USE_OPENMP
+        return compute.backend == Backend::CPU ? omp_get_max_threads() : 1;
+#else
+        return 1;
+#endif
+    }
+
 #ifdef LLM_USE_SYCL
     // ---- Device-resident forward state (v2 GPU pipeline) ----
     // Activations, KV cache mirror (full-attention layers only) and GDN
@@ -644,7 +657,7 @@ public:
                 // Apply QK-norm: per-head RMSNorm on Q and K (Qwen3-style)
                 if (lw.attn_q_norm) {
                     #ifdef LLM_USE_OPENMP
-                    #pragma omp parallel for
+                    #pragma omp parallel for num_threads(region_threads())
                     #endif
                     for (int h = 0; h < num_heads; h++) {
                         compute.rmsnorm(q.data() + h * head_dim,
@@ -655,7 +668,7 @@ public:
                 }
                 if (lw.attn_k_norm) {
                     #ifdef LLM_USE_OPENMP
-                    #pragma omp parallel for
+                    #pragma omp parallel for num_threads(region_threads())
                     #endif
                     for (int h = 0; h < num_kv_heads; h++) {
                         compute.rmsnorm(k.data() + h * head_dim,
@@ -675,9 +688,9 @@ public:
                 memcpy(kv_cache.key(l, pos), k.data(), kv_dim * sizeof(float));
                 memcpy(kv_cache.value(l, pos), v.data(), kv_dim * sizeof(float));
 
-                // Multi-head attention
+                // Multi-head attention (contains compute.softmax -> region_threads)
                 #ifdef LLM_USE_OPENMP
-                #pragma omp parallel for
+                #pragma omp parallel for num_threads(region_threads())
                 #endif
                 for (int h = 0; h < num_heads; h++) {
                     float* q_h = q.data() + h * head_dim;
