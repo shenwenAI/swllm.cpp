@@ -138,6 +138,13 @@ static void ensure_stream() {
     }
 }
 
+// Model::forward wraps the per-head QK-norm and attention loops in OpenMP
+// parallel-for regions that call these functions.  The memory pool
+// (unordered_maps), cublas handle and compute stream are NOT thread-safe, so
+// every public entry point serializes on this mutex.  Host-side cpu_* kernels
+// stay parallel; CUDA calls from worker threads execute one at a time.
+static std::mutex g_cuda_mtx;
+
 // ---- GPU availability check ----
 
 // Print information about all available CUDA devices to stderr.
@@ -188,6 +195,7 @@ static void ensure_cublas() {
 // Uses persistent GPU memory for weights to avoid repeated transfers.
 void cuda_matmul_transposed_weight(float* out, const float* x,
                                    const float* w, int N, int K) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_cublas();
     ensure_stream();
 
@@ -223,6 +231,7 @@ void cuda_matmul_transposed_weight(float* out, const float* x,
 // tests/test_gpu.cu; previously declared but never defined, so anything
 // reaching it failed at link time.
 void cuda_matmul(float* out, const float* a, const float* b, int M, int N, int K) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_cublas();
     ensure_stream();
 
@@ -277,6 +286,7 @@ __global__ void rmsnorm_kernel(float* out, const float* x, const float* w, int n
 }
 
 void cuda_rmsnorm(float* out, const float* x, const float* w, int n, float eps) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_stream();
     
     float *d_out, *d_x, *d_w;
@@ -341,6 +351,7 @@ __global__ void softmax_kernel(float* x, int n) {
 }
 
 void cuda_softmax(float* x, int n) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_stream();
     
     float* d_x;
@@ -368,6 +379,7 @@ __global__ void silu_mul_kernel(float* out, const float* gate, const float* up, 
 }
 
 void cuda_silu_elementwise_mul(float* out, const float* gate, const float* up, int n) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_stream();
     
     float *d_out, *d_gate, *d_up;
@@ -410,6 +422,7 @@ __global__ void rope_kernel(float* data, int dim, int head_dim, int pos, float t
 }
 
 void cuda_rope(float* q, float* k, int q_dim, int k_dim, int head_dim, int pos, float theta) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_stream();
     
     float *d_q, *d_k;
@@ -446,6 +459,7 @@ __global__ void add_kernel(float* out, const float* a, const float* b, int n) {
 }
 
 void cuda_add(float* out, const float* a, const float* b, int n) {
+    std::lock_guard<std::mutex> lk(g_cuda_mtx);
     ensure_stream();
     
     float *d_out, *d_a, *d_b;
