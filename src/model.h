@@ -1568,6 +1568,27 @@ private:
         }
         fprintf(stderr, "\n");
 
+        // Qwen3.5 uses (1 + weight) RMSNorm: the HF checkpoint stores the raw
+        // weight (e.g. input_layernorm[0]=1.0) while the runtime applies
+        // (1+weight). The GGUF conversion bakes the +1 into the stored tensor
+        // (verified: GGUF norm == HF norm + 1 for attn/ffn/output/q/k norms,
+        // but NOT for the GDN ssm_norm, which uses standard scaling). Add the
+        // +1 here for HF-directory loads so forward matches the GGUF path.
+        if (config.architecture == "qwen35" || config.architecture == "qwen35moe") {
+            auto add1 = [](float* a, int n) {
+                for (int i = 0; i < n; i++) a[i] += 1.0f;
+            };
+            if (weights.output_norm) add1(weights.output_norm, config.hidden_size);
+            for (auto& lw : weights.layers) {
+                if (lw.attn_norm) add1(lw.attn_norm, config.hidden_size);
+                if (lw.ffn_norm) add1(lw.ffn_norm, config.hidden_size);
+                if (lw.attn_q_norm) add1(lw.attn_q_norm, config.head_dim);
+                if (lw.attn_k_norm) add1(lw.attn_k_norm, config.head_dim);
+                // ssm_norm deliberately NOT shifted (standard RMSNorm scaling)
+            }
+            fprintf(stderr, "  Applied Qwen3.5 (1+weight) RMSNorm correction\n");
+        }
+
         // Initialize KV cache
         kv_cache.init(config.num_layers, config.max_seq_len, config.kv_dim);
 
