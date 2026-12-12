@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unordered_map>
 
 #include "gguf.h"
 
@@ -1237,10 +1238,21 @@ struct Compute {
                 cuda_matmul_transposed_weight(out, x,
                     static_cast<const float*>(w.data), N, K);
             } else {
-                std::vector<float> tmp(static_cast<size_t>(N) * K);
-                dequantize(w.data, tmp.data(),
-                           static_cast<int64_t>(N) * K, w.type);
-                cuda_matmul_transposed_weight(out, x, tmp.data(), N, K);
+                // Dequantize each distinct tensor ONCE (keyed by host pointer)
+                // and keep it; per-call dequantize of e.g. the 254M-element
+                // LM head would run on the CPU every token and make the GPU
+                // path slower than CPU-only.  The stable pointer also lets
+                // cuda_matmul_transposed_weight's upload cache hit.
+                static std::unordered_map<const void*, std::vector<float>>
+                    dequant_cache;
+                auto dit = dequant_cache.find(w.data);
+                if (dit == dequant_cache.end()) {
+                    std::vector<float> tmp(static_cast<size_t>(N) * K);
+                    dequantize(w.data, tmp.data(),
+                               static_cast<int64_t>(N) * K, w.type);
+                    dit = dequant_cache.emplace(w.data, std::move(tmp)).first;
+                }
+                cuda_matmul_transposed_weight(out, x, dit->second.data(), N, K);
             }
             return;
         }
