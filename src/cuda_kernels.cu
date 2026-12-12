@@ -119,11 +119,11 @@ static std::unordered_map<const void*, GPUWeightCache> g_weight_cache;
 
 inline void* get_cached_weight(const void* h_ptr, size_t bytes) {
     auto& cache = g_weight_cache[h_ptr];
+    // Weights are read-only after load: upload once and reuse.  A full
+    // re-upload on every matmul (the previous behaviour) meant re-copying
+    // e.g. the ~1GB LM head each token, making the GPU path slower than CPU.
     if (!cache.is_cached || cache.size != bytes) {
         cache.cache(h_ptr, bytes);
-    } else {
-        // Update cache in case weights changed
-        CUDA_CHECK(cudaMemcpy(cache.d_data, h_ptr, bytes, cudaMemcpyHostToDevice));
     }
     return cache.d_data;
 }
@@ -191,27 +191,16 @@ void cuda_matmul_transposed_weight(float* out, const float* x,
     ensure_cublas();
     ensure_stream();
 
-    float *d_x, *d_w, *d_out;
     size_t x_size = K * sizeof(float);
     size_t w_size = (size_t)N * K * sizeof(float);
     size_t out_size = N * sizeof(float);
 
-    // Allocate from memory pool (faster than cudaMalloc)
-    d_x = static_cast<float*>(cuda_malloc_pooled(x_size));
-    d_w = static_cast<float*>(cuda_malloc_pooled(w_size));
-    d_out = static_cast<float*>(cuda_malloc_pooled(out_size));
+    // Persistent device copy of the weight (allocated on first call only)
+    float* d_w = static_cast<float*>(get_cached_weight(w, w_size));
+    float* d_x = static_cast<float*>(cuda_malloc_pooled(x_size));
+    float* d_out = static_cast<float*>(cuda_malloc_pooled(out_size));
 
-    // Copy input vector to GPU
     CUDA_CHECK(cudaMemcpyAsync(d_x, x, x_size, cudaMemcpyHostToDevice, compute_stream));
-    
-    // Use cached weight pointer if available, otherwise copy
-    auto it = g_weight_cache.find(w);
-    if (it != g_weight_cache.end() && it->second.is_cached) {
-        d_w = static_cast<float*>(it->second.d_data);
-    } else {
-        CUDA_CHECK(cudaMemcpyAsync(d_w, w, w_size, cudaMemcpyHostToDevice, compute_stream));
-        g_weight_cache[w].cache(w, w_size);
-    }
 
     float alpha = 1.0f, beta = 0.0f;
     // cuBLAS uses column-major, so we compute B^T * A^T = (A*B)^T
@@ -220,13 +209,45 @@ void cuda_matmul_transposed_weight(float* out, const float* x,
 
     // Copy result back to host
     CUDA_CHECK(cudaMemcpyAsync(out, d_out, out_size, cudaMemcpyDeviceToHost, compute_stream));
-    
+
     // Synchronize to ensure completion
     CUDA_CHECK(cudaStreamSynchronize(compute_stream));
 
     // Return memory to pool
     cuda_free_pooled(d_x);
     cuda_free_pooled(d_out);
+}
+
+// Compute out[M×N] = a[M×K] × b[K×N], all row-major HOST buffers.
+// Declared in tensor.h (Compute::matmul CUDA dispatch) and exercised by
+// tests/test_gpu.cu; previously declared but never defined, so anything
+// reaching it failed at link time.
+void cuda_matmul(float* out, const float* a, const float* b, int M, int N, int K) {
+    ensure_cublas();
+    ensure_stream();
+
+    size_t a_size = (size_t)M * K * sizeof(float);
+    size_t b_size = (size_t)K * N * sizeof(float);
+    size_t c_size = (size_t)M * N * sizeof(float);
+
+    float* d_a = static_cast<float*>(cuda_malloc_pooled(a_size));
+    float* d_b = static_cast<float*>(cuda_malloc_pooled(b_size));
+    float* d_c = static_cast<float*>(cuda_malloc_pooled(c_size));
+
+    CUDA_CHECK(cudaMemcpyAsync(d_a, a, a_size, cudaMemcpyHostToDevice, compute_stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_b, b, b_size, cudaMemcpyHostToDevice, compute_stream));
+
+    float alpha = 1.0f, beta = 0.0f;
+    // Row-major C = A*B  ==  column-major C^T = B^T * A^T
+    cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                N, M, K, &alpha, d_b, N, d_a, K, &beta, d_c, N);
+
+    CUDA_CHECK(cudaMemcpyAsync(out, d_c, c_size, cudaMemcpyDeviceToHost, compute_stream));
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+
+    cuda_free_pooled(d_a);
+    cuda_free_pooled(d_b);
+    cuda_free_pooled(d_c);
 }
 
 // ---- RMS Norm kernel with persistent memory ----
@@ -260,25 +281,18 @@ void cuda_rmsnorm(float* out, const float* x, const float* w, int n, float eps) 
     
     float *d_out, *d_x, *d_w;
     size_t buf_size = n * sizeof(float);
-    
+
     // Use pooled memory allocation
     d_out = static_cast<float*>(cuda_malloc_pooled(buf_size));
     d_x = static_cast<float*>(cuda_malloc_pooled(buf_size));
-    d_w = static_cast<float*>(cuda_malloc_pooled(buf_size));
 
     CUDA_CHECK(cudaMemcpyAsync(d_x, x, buf_size, cudaMemcpyHostToDevice, compute_stream));
-    
-    // Check for cached weights
-    auto it = g_weight_cache.find(w);
-    if (it != g_weight_cache.end() && it->second.is_cached) {
-        d_w = static_cast<float*>(it->second.d_data);
-    } else {
-        CUDA_CHECK(cudaMemcpyAsync(d_w, w, buf_size, cudaMemcpyHostToDevice, compute_stream));
-        g_weight_cache[w].cache(w, buf_size);
-    }
+
+    // Persistent device copy of the norm weight (no per-call re-upload)
+    d_w = static_cast<float*>(get_cached_weight(w, buf_size));
 
     int threads = 256;
-    rmsnorm_kernel<<<1, threads, threads * sizeof(float)>>>(d_out, d_x, d_w, n, eps);
+    rmsnorm_kernel<<<1, threads, threads * sizeof(float), compute_stream>>>(d_out, d_x, d_w, n, eps);
 
     CUDA_CHECK(cudaMemcpyAsync(out, d_out, buf_size, cudaMemcpyDeviceToHost, compute_stream));
     CUDA_CHECK(cudaStreamSynchronize(compute_stream));
@@ -336,7 +350,7 @@ void cuda_softmax(float* x, int n) {
     CUDA_CHECK(cudaMemcpyAsync(d_x, x, buf_size, cudaMemcpyHostToDevice, compute_stream));
 
     int threads = 256;
-    softmax_kernel<<<1, threads, threads * sizeof(float)>>>(d_x, n);
+    softmax_kernel<<<1, threads, threads * sizeof(float), compute_stream>>>(d_x, n);
 
     CUDA_CHECK(cudaMemcpyAsync(x, d_x, buf_size, cudaMemcpyDeviceToHost, compute_stream));
     CUDA_CHECK(cudaStreamSynchronize(compute_stream));
@@ -368,7 +382,7 @@ void cuda_silu_elementwise_mul(float* out, const float* gate, const float* up, i
 
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
-    silu_mul_kernel<<<blocks, threads>>>(d_out, d_gate, d_up, n);
+    silu_mul_kernel<<<blocks, threads, 0, compute_stream>>>(d_out, d_gate, d_up, n);
 
     CUDA_CHECK(cudaMemcpyAsync(out, d_out, buf_size, cudaMemcpyDeviceToHost, compute_stream));
     CUDA_CHECK(cudaStreamSynchronize(compute_stream));
@@ -411,8 +425,8 @@ void cuda_rope(float* q, float* k, int q_dim, int k_dim, int head_dim, int pos, 
     int threads = 256;
     int q_blocks = (q_dim / 2 + threads - 1) / threads;
     int k_blocks = (k_dim / 2 + threads - 1) / threads;
-    rope_kernel<<<q_blocks, threads>>>(d_q, q_dim, head_dim, pos, theta);
-    rope_kernel<<<k_blocks, threads>>>(d_k, k_dim, head_dim, pos, theta);
+    rope_kernel<<<q_blocks, threads, 0, compute_stream>>>(d_q, q_dim, head_dim, pos, theta);
+    rope_kernel<<<k_blocks, threads, 0, compute_stream>>>(d_k, k_dim, head_dim, pos, theta);
 
     CUDA_CHECK(cudaMemcpyAsync(q, d_q, q_size, cudaMemcpyDeviceToHost, compute_stream));
     CUDA_CHECK(cudaMemcpyAsync(k, d_k, k_size, cudaMemcpyDeviceToHost, compute_stream));
@@ -446,7 +460,7 @@ void cuda_add(float* out, const float* a, const float* b, int n) {
 
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
-    add_kernel<<<blocks, threads>>>(d_out, d_a, d_b, n);
+    add_kernel<<<blocks, threads, 0, compute_stream>>>(d_out, d_a, d_b, n);
 
     CUDA_CHECK(cudaMemcpyAsync(out, d_out, buf_size, cudaMemcpyDeviceToHost, compute_stream));
     CUDA_CHECK(cudaStreamSynchronize(compute_stream));
