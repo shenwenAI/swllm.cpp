@@ -528,7 +528,7 @@ cmake .. -DGPU_BACKEND=SYCL -DCMAKE_CXX_COMPILER=icpx
 
 ## License
 
-This project is licensed under the [GPL-3.0 License](LICENSE).
+This project is licensed under the [Apache-2.0 License](LICENSE).
 
 ## Contributing
 
