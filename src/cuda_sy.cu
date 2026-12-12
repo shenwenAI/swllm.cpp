@@ -355,6 +355,109 @@ dim3 g2(int n, int warp_rows = 32) {
 
 }  // namespace
 
+// ---- Quantized GEMV kernels (device-resident; layouts verified against
+// the CPU fused kernels in tensor.h) ----
+
+__device__ __forceinline__ float fp16_d(unsigned short h) {
+    return __half2float(__ushort_as_half(h));
+}
+
+// Q8_0: 32-elem blocks {half d; int8 qs[32]} = 34B.
+__global__ void gemv_q8_0_kernel(float* __restrict__ out, const float* __restrict__ x,
+                                 const uint8_t* __restrict__ w, int N, int K) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+    const int nb = K / 32;
+    const uint8_t* wrow = w + (size_t)row * nb * 34;
+    float acc = 0.0f;
+    for (int s = threadIdx.x; s < nb; s += 32) {
+        const uint8_t* blk = wrow + (size_t)s * 34;
+        const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
+        acc += d * (float)(signed char)blk[2 + threadIdx.x] * x[(size_t)s * 32 + threadIdx.x];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (threadIdx.x == 0) out[row] = acc;
+}
+
+// Q4_K: {d,dmin f16; scales[12]; qs[128]} = 144B / 256 elems.
+// Element e: sub-block is=e/32; byte=e/2; low nibble=even e.
+// Lane owns e = lane*8 .. +7 (never spans sub-blocks).
+__device__ __forceinline__ void q4k_sc_min(const uint8_t* sc, int is,
+                                           float d, float dm, float& d1, float& m1) {
+    if (is < 4) {
+        d1 = d * (sc[is] & 63);
+        m1 = dm * (sc[is + 4] & 63);
+    } else {
+        d1 = d * ((sc[is + 4] & 0x0F) | ((sc[is - 4] >> 6) << 4));
+        m1 = dm * ((sc[is + 4] >> 4) | ((sc[is] >> 6) << 4));
+    }
+}
+__global__ void gemv_q4_k_kernel(float* __restrict__ out, const float* __restrict__ x,
+                                 const uint8_t* __restrict__ w, int N, int K) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+    const int nb = K / 256;
+    const uint8_t* wrow = w + (size_t)row * nb * 144;
+    float acc = 0.0f;
+    for (int p = 0; p < nb; p++) {
+        const uint8_t* blk = wrow + (size_t)p * 144;
+        const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
+        const float dm = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 2));
+        float d1, m1;
+        q4k_sc_min(blk + 4, threadIdx.x / 4, d, dm, d1, m1);
+        const uint8_t* qs = blk + 16;
+        const int e0 = threadIdx.x * 8;
+        const float* xb = x + (size_t)p * 256 + e0;
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const uint8_t b = qs[(e0 + i) >> 1];
+            acc += (d1 * (float)(b & 0xF) - m1) * xb[i];
+            acc += (d1 * (float)(b >> 4) - m1) * xb[i + 1];
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (threadIdx.x == 0) out[row] = acc;
+}
+
+// Q6_K: {ql[128]; qh[64]; int8 sc[16]; d f16} = 210B / 256 elems.
+// e: m=e&127, g=e>>7. ql byte g*64 + m%64, low nib if m<64 else high.
+// qh byte g*32 + (m&31), shift (m/32)*2. sc idx g*16 + (m&31)/16 + (m/32)*2.
+__global__ void gemv_q6_k_kernel(float* __restrict__ out, const float* __restrict__ x,
+                                 const uint8_t* __restrict__ w, int N, int K) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+    const int nb = K / 256;
+    const uint8_t* wrow = w + (size_t)row * nb * 210;
+    float acc = 0.0f;
+    for (int p = 0; p < nb; p++) {
+        const uint8_t* blk = wrow + (size_t)p * 210;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
+        const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 208));
+        const float* xb = x + (size_t)p * 256 + threadIdx.x * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int e = threadIdx.x * 8 + i;
+            const int m = e & 127, g = e >> 7;
+            const uint8_t lb = ql[g * 64 + (m % 64)];
+            const int nib = (m < 64) ? (lb & 0xF) : (lb >> 4);
+            const uint8_t hb = qh[g * 32 + (m & 31)];
+            const int q6 = nib | ((int)((hb >> ((m / 32) * 2)) & 3) << 4);
+            acc += d * (float)sc[g * 16 + (m & 31) / 16 + (m / 32) * 2]
+                         * (float)(q6 - 32) * xb[i];
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (threadIdx.x == 0) out[row] = acc;
+}
+
 // ---------- public API ----------
 
 bool sycl_backend_init() {
@@ -407,6 +510,9 @@ void* sy_weight(const void* host, size_t bytes) {
 void sy_gemv(void* out, const float* x, const void* w, int type, int N, int K) {
     dim3 blk(32, 8);
     dim3 grd((N + 7) / 8);
+    if (type == GGML_TYPE_Q8_0) { gemv_q8_0_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
+    if (type == GGML_TYPE_Q4_K) { gemv_q4_k_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
+    if (type == GGML_TYPE_Q6_K) { gemv_q6_k_kernel<<<grd, blk>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
     if (type == GGML_TYPE_F32)
         gemv_kernel<0><<<grd, blk>>>((float*)out, x, w, N, K);
     else if (type == GGML_TYPE_BF16)

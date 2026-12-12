@@ -282,7 +282,14 @@ public:
         // neox-style rope (Qwen family), non-MoE, float-ish weight types.
         if (!config.rope_neox || config.is_moe || hd <= 0) return false;
         auto ok_t = [](GGMLType t) {
-            return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
+            // F32/F16/BF16 everywhere; K-quant GEMV kernels exist on CUDA.
+            if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16)
+                return true;
+#ifdef LLM_USE_CUDA
+            return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K;
+#else
+            return false;
+#endif
         };
         if (!ok_t(weights.output.type)) return false;
         for (auto& lw : weights.layers) {
