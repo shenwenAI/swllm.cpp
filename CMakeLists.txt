@@ -8,6 +8,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Options
 option(LLM_CUDA "Enable CUDA GPU support" OFF)
 option(LLM_OPENMP "Enable OpenMP parallelization" ON)
+set(GPU_BACKEND "CPU" CACHE STRING "GPU backend: CPU|CUDA|SYCL")
+
+# Map GPU_BACKEND onto the legacy LLM_CUDA option
+if(GPU_BACKEND STREQUAL "CUDA")
+    set(LLM_CUDA ON)
+endif()
 
 # Source files
 set(LLM_SOURCES src/main.cpp)
@@ -77,6 +83,26 @@ if(LLM_CUDA)
             set_target_properties(swllm PROPERTIES CUDA_ARCHITECTURES "70;75;80")
         endif()
     endif()
+endif()
+
+# SYCL / Intel GPU (requires icpx or clang with -fsycl)
+if(GPU_BACKEND STREQUAL "SYCL")
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|IntelLLVM")
+        message(FATAL_ERROR "GPU_BACKEND=SYCL requires icpx/clang "
+                "(configure with -DCMAKE_CXX_COMPILER=icpx)")
+    endif()
+    target_compile_definitions(swllm PRIVATE LLM_USE_SYCL)
+    set_source_files_properties(src/sycl_kernels.cpp PROPERTIES
+        COMPILE_OPTIONS "-fsycl")
+    target_sources(swllm PRIVATE src/sycl_kernels.cpp)
+    target_link_options(swllm PRIVATE -fsycl)
+    # Embed the oneAPI compiler lib dir so the binary runs without sourcing
+    # setvars.sh (libsycl/libiomp5 live next to icpx in ../lib)
+    get_filename_component(_sycl_bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_sycl_libdir "${_sycl_bindir}" DIRECTORY)
+    set_target_properties(swllm PROPERTIES
+        BUILD_RPATH "${_sycl_libdir}/lib")
+    message(STATUS "SYCL backend enabled (compiler: ${CMAKE_CXX_COMPILER})")
 endif()
 
 # Math library on Linux

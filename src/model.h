@@ -20,6 +20,8 @@
 // ---- GatedDeltaNet helpers ----
 
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+inline float silu_f(float x) { return x / (1.0f + expf(-x)); }
+inline float softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 // ---- Model configuration ----
 
@@ -63,6 +65,8 @@ struct ModelConfig {
 struct LayerWeights {
     float* attn_norm = nullptr;     // [hidden_size]
     QuantWeight wq;                 // [num_heads * head_dim, hidden_size]
+    QuantWeight wq_gate;            // [num_heads * head_dim, hidden_size]
+                                    // (Qwen3.5: attn_q fuses query+gate, split at load)
     QuantWeight wk;                 // [num_kv_heads * head_dim, hidden_size]
     QuantWeight wv;                 // [num_kv_heads * head_dim, hidden_size]
     QuantWeight wo;                 // [hidden_size, num_heads * head_dim]
@@ -86,6 +90,7 @@ struct LayerWeights {
     QuantWeight w_ssm_conv1d;       // [value_dim, 1, conv_width]
     float* ssm_conv1d_data = nullptr; // [value_dim * conv_width] dequantized
     QuantWeight w_ssm_dt;           // [num_v_heads, hidden_size]
+    float* ssm_dt_bias = nullptr;   // [num_v_heads] (Qwen3.5: ssm_dt.bias)
     QuantWeight w_ssm_out;          // [hidden_size, value_dim]
     float* ssm_norm = nullptr;      // [value_dim]
 };
@@ -139,14 +144,17 @@ struct LinearAttentionState {
     int conv_width = 0;
     int value_dim = 0;
 
-    void init(int nv, int kd, int vd, int cw) {
+    // qkv_ch: number of conv channels (2*key_dim + value_dim for Qwen3.5,
+    // where the conv1d covers the full mixed_qkv projection; 0 = value only)
+    void init(int nv, int kd, int vd, int cw, int qkv_ch = 0) {
         num_v_heads = nv;
         key_head_dim = kd;
         value_head_dim = vd;
         conv_width = cw;
         value_dim = nv * vd;
         recurrent.assign(static_cast<size_t>(nv) * kd * vd, 0.0f);
-        conv_state.assign(static_cast<size_t>(value_dim) * cw, 0.0f);
+        int chans = qkv_ch > 0 ? qkv_ch : value_dim;
+        conv_state.assign(static_cast<size_t>(chans) * cw, 0.0f);
     }
 
     void clear() {
@@ -184,12 +192,15 @@ public:
 
     // Dequantized weight storage
     std::vector<std::vector<float>> weight_storage;
+    // Raw byte storage for native-format weight splits (e.g. Qwen3.5 fused Q+gate)
+    std::vector<std::vector<uint8_t>> byte_storage;
 
     // Scratch buffers for inference
     std::vector<float> x;       // [hidden_size] current hidden state
     std::vector<float> xb;      // [hidden_size] buffer
     std::vector<float> xb2;     // [hidden_size] buffer
     std::vector<float> q;       // [num_heads * head_dim]
+    std::vector<float> qgate;   // [num_heads * head_dim] Qwen3.5 attn output gate
     std::vector<float> k;       // [num_kv_heads * head_dim]
     std::vector<float> v;       // [num_kv_heads * head_dim]
     std::vector<float> att;     // [num_heads, max_seq_len]
@@ -283,6 +294,13 @@ public:
                 // QKV projections
                 compute.matmul_transposed_q(q.data(), xb.data(), lw.wq,
                                             num_heads * head_dim, dim);
+                // Qwen3.5: attn_q fuses query + output gate; the gate is
+                // applied to the attention output before o_proj
+                if (lw.wq_gate.valid()) {
+                    compute.matmul_transposed_q(qgate.data(), xb.data(),
+                                                lw.wq_gate,
+                                                num_heads * head_dim, dim);
+                }
                 compute.matmul_transposed_q(k.data(), xb.data(), lw.wk,
                                             num_kv_heads * head_dim, dim);
                 compute.matmul_transposed_q(v.data(), xb.data(), lw.wv,
@@ -320,7 +338,8 @@ public:
                 // Apply RoPE (separate Q and K dims for GQA correctness)
                 compute.rope(q.data(), k.data(), num_heads * head_dim,
                              num_kv_heads * head_dim, head_dim,
-                             pos, config.rope_theta, rope_freqs.data(), config.rope_neox);
+                             pos, config.rope_theta, rope_freqs.data(),
+                             config.rope_neox, config.rope_dim);
 
                 // Store K, V in cache
                 memcpy(kv_cache.key(l, pos), k.data(), kv_dim * sizeof(float));
@@ -357,6 +376,16 @@ public:
                         for (int d = 0; d < head_dim; d++) {
                             out_h[d] += w * v_t[d];
                         }
+                    }
+                }
+
+                // Apply Qwen3.5 gated attention: out = out * sigmoid(gate)
+                if (lw.wq_gate.valid()) {
+                    #ifdef LLM_USE_OPENMP
+                    #pragma omp parallel for
+                    #endif
+                    for (int i = 0; i < num_heads * head_dim; i++) {
+                        xb2[i] *= sigmoid_f(qgate[i]);
                     }
                 }
 
@@ -403,105 +432,115 @@ public:
                     for (int h = 0; h < n_v_heads; h++) gdn_beta[h] = 1.0f;
                 }
 
-                // 4. Alpha projection (per-head decay gating)
-                bool alpha_valid = lw.w_ssm_alpha.valid();
-                if (alpha_valid) {
+                // 4. Alpha projection (decay input)
+                if (lw.w_ssm_alpha.valid()) {
                     compute.matmul_transposed_q(gdn_alpha.data(), xb.data(),
                                                 lw.w_ssm_alpha, n_v_heads, dim);
                 }
 
-                // 5. DT projection (per-head, optional)
-                bool dt_valid = lw.w_ssm_dt.valid();
-                if (dt_valid) {
-                    compute.matmul_transposed_q(gdn_dt.data(), xb.data(),
-                                                lw.w_ssm_dt, n_v_heads, dim);
-                }
-
-                // 6. Causal depthwise conv1d on V
+                // 5. Causal depthwise conv1d over the FULL mixed_qkv + SiLU
+                //    (conv weights: [conv_width, qkv_dim] dequantized, channel
+                //    c at offset c * conv_width)
                 if (ls.conv_width > 0 && lw.ssm_conv1d_data) {
-                    for (int d = 0; d < value_dim_gdn; d++) {
+                    for (int d = 0; d < qkv_dim; d++) {
                         float* cs = ls.channel_conv(d);
-                        // Shift history left by 1, insert current v
+                        // Shift history left by 1, insert current value
                         for (int w = 0; w < ls.conv_width - 1; w++) {
                             cs[w] = cs[w + 1];
                         }
-                        cs[ls.conv_width - 1] = gdn_v_ptr[d];
-                        // Compute convolution output
+                        cs[ls.conv_width - 1] = gdn_qkv[d];
+                        // Compute convolution output + SiLU in place
                         float sum = 0.0f;
-                        const float* cw = lw.ssm_conv1d_data + d * ls.conv_width;
+                        const float* cw = lw.ssm_conv1d_data +
+                                          static_cast<size_t>(d) * ls.conv_width;
                         for (int w = 0; w < ls.conv_width; w++) {
                             sum += cw[w] * cs[w];
                         }
-                        gdn_conv_out[d] = sum;
+                        gdn_qkv[d] = silu_f(sum);
                     }
-                } else {
-                    memcpy(gdn_conv_out.data(), gdn_v_ptr,
-                           value_dim_gdn * sizeof(float));
                 }
 
-                // 7. Per-head delta rule state update and query
+                // 6. Per-head log-decay: g = -exp(A_log) * softplus(a + dt_bias)
+                //    (transformers Qwen3_5GatedDeltaNet)
+                for (int h = 0; h < n_v_heads; h++) {
+                    float base_rate = lw.ssm_a ? expf(lw.ssm_a[h]) : 1.0f;
+                    float a_in = lw.w_ssm_alpha.valid() ? gdn_alpha[h] : 0.0f;
+                    if (lw.ssm_dt_bias) a_in += lw.ssm_dt_bias[h];
+                    gdn_dt[h] = -base_rate * softplus_f(a_in);
+                }
+
+                // 7. Per-head gated delta-rule recurrence, matching
+                //    torch_recurrent_gated_delta_rule with
+                //    use_qk_l2norm_in_kernel=True:
+                //      q, k = l2norm(q, k); q *= 1/sqrt(k_hd)
+                //      S *= exp(g); u = (v - Sᵀk) * beta; S += k ⊗ u; y = Sᵀq
+                const float qs = 1.0f / sqrtf(static_cast<float>(k_hd));
                 for (int h = 0; h < n_v_heads; h++) {
                     float* S = ls.head_state(h);
-                    int k_head = h % n_k_heads;  // GQA-style key head sharing
+                    int k_head = n_v_heads > n_k_heads
+                                     ? h / (n_v_heads / n_k_heads) : h;
                     float* qh = gdn_q_ptr + k_head * k_hd;
                     float* kh = gdn_k_ptr + k_head * k_hd;
-                    float* vh = gdn_conv_out.data() + h * v_hd;
+                    float* vh = gdn_v_ptr + h * v_hd;
 
-                    // Compute decay: exp(-exp(a_param) * sigmoid(alpha))
-                    float base_rate = lw.ssm_a ? expf(lw.ssm_a[h]) : 1.0f;
-                    float alpha_gate = alpha_valid ? sigmoid_f(gdn_alpha[h]) : 1.0f;
-                    float log_decay = -base_rate * alpha_gate;
-                    if (dt_valid) {
-                        log_decay *= sigmoid_f(gdn_dt[h]);
+                    // L2 norms (eps=1e-6, FLA convention)
+                    float qn = 0.0f, kn = 0.0f;
+                    for (int i = 0; i < k_hd; i++) {
+                        qn += qh[i] * qh[i];
+                        kn += kh[i] * kh[i];
                     }
-                    float decay = expf(log_decay);
+                    qn = 1.0f / sqrtf(qn + 1e-6f);
+                    kn = 1.0f / sqrtf(kn + 1e-6f);
+
+                    float decay = expf(gdn_dt[h]);
                     float beta_h = gdn_beta[h];
 
-                    // Prediction: e = S^T @ k  (what the state predicts for key)
+                    // Decay the state, then prediction with decayed state
                     for (int j = 0; j < v_hd; j++) {
                         float sum = 0.0f;
                         for (int i = 0; i < k_hd; i++) {
+                            S[i * v_hd + j] *= decay;
                             sum += S[i * v_hd + j] * kh[i];
                         }
-                        gdn_pred[j] = sum;
+                        gdn_pred[j] = (vh[j] - sum * kn) * beta_h;
                     }
 
-                    // State update: S = decay * S + beta * outer(k, v - prediction)
+                    // State update: S[i][j] += k[i] * u[j]
                     for (int i = 0; i < k_hd; i++) {
+                        float* Si = S + i * v_hd;
+                        float ki = kh[i] * kn;
                         for (int j = 0; j < v_hd; j++) {
-                            float delta = vh[j] - gdn_pred[j];
-                            S[i * v_hd + j] = decay * S[i * v_hd + j]
-                                              + beta_h * kh[i] * delta;
+                            Si[j] += ki * gdn_pred[j];
                         }
                     }
 
-                    // Query: y[h] = S^T @ q
+                    // Query: y[h] = Sᵀ @ (q * scale)
                     float* yh = gdn_y.data() + h * v_hd;
                     for (int j = 0; j < v_hd; j++) {
                         float sum = 0.0f;
                         for (int i = 0; i < k_hd; i++) {
                             sum += S[i * v_hd + j] * qh[i];
                         }
-                        yh[j] = sum;
+                        yh[j] = sum * qn * qs;
                     }
                 }
 
-                // 8. Group RMSNorm on output (per head group)
-                if (lw.ssm_norm) {
+                // 8. Gated RMSNorm (Qwen3_5RMSNormGated, norm before gate):
+                //    y = weight * (y * rsqrt(mean(y²) + eps)) * silu(z)
+                //    (ssm_norm is per-head [v_hd], shared across heads)
+                {
+                    float eps = config.rms_norm_eps;
                     for (int h = 0; h < n_v_heads; h++) {
                         float* yh = gdn_y.data() + h * v_hd;
                         float ss = 0.0f;
                         for (int j = 0; j < v_hd; j++) ss += yh[j] * yh[j];
-                        ss = 1.0f / sqrtf(ss / v_hd + 1e-5f);
+                        ss = 1.0f / sqrtf(ss / v_hd + eps);
                         for (int j = 0; j < v_hd; j++) {
-                            yh[j] = yh[j] * ss * lw.ssm_norm[h * v_hd + j];
+                            float wj = lw.ssm_norm ? lw.ssm_norm[j] : 1.0f;
+                            float zj = gdn_z[h * v_hd + j];
+                            yh[j] = yh[j] * ss * wj * silu_f(zj);
                         }
                     }
-                }
-
-                // 9. Gate: y = y * sigmoid(z)
-                for (int d = 0; d < value_dim_gdn; d++) {
-                    gdn_y[d] *= sigmoid_f(gdn_z[d]);
                 }
 
                 // 10. Output projection
@@ -649,6 +688,19 @@ private:
                     config.layer_types.push_back(
                         v == 0 ? "full_attention" : "linear_attention");
                 }
+            } else if (int interval = static_cast<int>(
+                    gguf.get_i64(arch + ".full_attention_interval", 0));
+                    interval > 0) {
+                // Some GGUF conversions (e.g. unsloth Qwen3.5) omit the
+                // layer_types array and only store full_attention_interval.
+                // Layer l is full attention when (l + 1) % interval == 0.
+                config.layer_types.clear();
+                config.layer_types.reserve(config.num_layers);
+                for (int l = 0; l < config.num_layers; l++) {
+                    config.layer_types.push_back(
+                        (l + 1) % interval == 0
+                            ? "full_attention" : "linear_attention");
+                }
             }
         }
 
@@ -675,6 +727,74 @@ private:
                 gguf.get_i64(arch + ".attention.linear_head_count", 0));
             config.linear_conv_kernel_dim = static_cast<int>(
                 gguf.get_i64(arch + ".ssm.conv_kernel", 0));
+
+            // Fallbacks for conversions that omit the linear_* keys (e.g.
+            // unsloth qwen35 GGUFs).  Derive from ACTUAL TENSOR SHAPES:
+            // metadata keys are ambiguous (in 9B, ssm.group_count=16 is the
+            // number of KEY heads while time_step_rank/ssm_a length = 32 is
+            // the number of VALUE heads; in 0.8B they coincidentally match).
+            auto tensor_rows = [&](const char* name) -> int64_t {
+                auto it = gguf.tensors.find(name);
+                if (it != gguf.tensors.end() && it->second.n_dims >= 2)
+                    return static_cast<int64_t>(it->second.dims[1]);
+                return 0;
+            };
+            auto tensor_len = [&](const char* name) -> int64_t {
+                auto it = gguf.tensors.find(name);
+                if (it != gguf.tensors.end() && it->second.n_dims >= 1)
+                    return static_cast<int64_t>(it->second.dims[0]);
+                return 0;
+            };
+            int ssm_group = static_cast<int>(
+                gguf.get_i64(arch + ".ssm.group_count", 0));
+            int ssm_state = static_cast<int>(
+                gguf.get_i64(arch + ".ssm.state_size", 0));
+
+            // head_v_dim == ssm_norm length (per-head gated norm)
+            if (config.linear_value_head_dim <= 0) {
+                int64_t nv = tensor_len("blk.0.ssm_norm.weight");
+                config.linear_value_head_dim =
+                    nv > 0 ? static_cast<int>(nv) : ssm_state;
+            }
+            // num_v_heads == len(ssm_a) == in_proj_a/b output rows
+            if (config.linear_num_value_heads <= 0) {
+                int64_t na = tensor_len("blk.0.ssm_a");
+                if (na <= 0) {
+                    na = tensor_rows("blk.0.ssm_alpha.weight");
+                }
+                if (na <= 0) {
+                    na = gguf.get_i64(arch + ".ssm.time_step_rank", 0);
+                }
+                config.linear_num_value_heads = static_cast<int>(na);
+            }
+            // head_k_dim: state_size, else same as head_v_dim
+            if (config.linear_key_head_dim <= 0) {
+                config.linear_key_head_dim = ssm_state > 0
+                    ? ssm_state : config.linear_value_head_dim;
+            }
+            // num_k_heads from attn_qkv rows: rows = 2*key_dim + value_dim
+            if (config.linear_num_key_heads <= 0 &&
+                config.linear_key_head_dim > 0 &&
+                config.linear_value_head_dim > 0 &&
+                config.linear_num_value_heads > 0) {
+                int64_t vdim = static_cast<int64_t>(
+                    config.linear_num_value_heads) *
+                    config.linear_value_head_dim;
+                int64_t rows = tensor_rows("blk.0.attn_qkv.weight");
+                if (rows > vdim) {
+                    int64_t key_dim = (rows - vdim) / 2;
+                    config.linear_num_key_heads = static_cast<int>(
+                        key_dim / config.linear_key_head_dim);
+                } else if (ssm_group > 0) {
+                    config.linear_num_key_heads = ssm_group;
+                }
+            }
+            if (config.linear_conv_kernel_dim <= 0) {
+                // ssm_conv1d.weight dims = [conv_width, channels]
+                int64_t cw = tensor_len("blk.0.ssm_conv1d.weight");
+                config.linear_conv_kernel_dim = cw > 0
+                    ? static_cast<int>(cw) : 4;  // Qwen3.5 default
+            }
         }
 
         // Get vocab size from tokenizer if not in model metadata
@@ -803,6 +923,7 @@ private:
                 weights.layers[l].w_ssm_conv1d = load_tensor_raw(prefix + "ssm_conv1d.weight", -1, true);
                 weights.layers[l].ssm_conv1d_data = load_tensor(prefix + "ssm_conv1d.weight", -1, true);
                 weights.layers[l].w_ssm_dt = load_tensor_raw(prefix + "ssm_dt.weight", -1, true);
+                weights.layers[l].ssm_dt_bias = load_tensor(prefix + "ssm_dt.bias", -1, true);
                 weights.layers[l].w_ssm_out = load_tensor_raw(prefix + "ssm_out.weight", -1, true);
                 weights.layers[l].ssm_norm = load_tensor(prefix + "ssm_norm.weight", -1, true);
             }
@@ -811,6 +932,54 @@ private:
             // layers if converted from QKV format)
             weights.layers[l].wq = load_tensor_raw(prefix + "attn_q.weight",
                 static_cast<int64_t>(n_heads) * head_dim * dim, !is_linear);
+
+            // Qwen3.5 full-attention layers store a fused query+gate in
+            // attn_q.weight with rows interleaved per head:
+            //   head h -> [q rows (head_dim), gate rows (head_dim)]
+            // Split into pure query rows and a separate gate weight.
+            // The split copies WHOLE output rows, which are self-contained
+            // (each row = dim elements = dim/block_size quant blocks), so it
+            // works for F32/F16/BF16 and all block-quantized types alike.
+            if (!is_linear && weights.layers[l].wq.valid()) {
+                auto qit = gguf.tensors.find(prefix + "attn_q.weight");
+                if (qit != gguf.tensors.end()) {
+                    const GGUFTensorInfo& qinfo = qit->second;
+                    int64_t want = static_cast<int64_t>(n_heads) * head_dim;
+                    int64_t rows = qinfo.n_dims >= 2
+                                       ? static_cast<int64_t>(qinfo.dims[1]) : 0;
+                    size_t blk = ggml_block_size(qinfo.type);
+                    size_t bsz = ggml_type_size(qinfo.type);  // bytes / block
+                    if (rows == 2 * want && blk > 0 && bsz > 0 &&
+                        (size_t)dim % blk == 0) {
+                        const uint8_t* src = static_cast<const uint8_t*>(
+                            gguf.get_tensor_data(prefix + "attn_q.weight"));
+                        size_t row_bytes = static_cast<size_t>(dim / blk) * bsz;
+                        size_t head_bytes = static_cast<size_t>(head_dim) * row_bytes;
+                        byte_storage.emplace_back(
+                            static_cast<size_t>(want) * row_bytes);
+                        byte_storage.emplace_back(
+                            static_cast<size_t>(want) * row_bytes);
+                        uint8_t* qdst = byte_storage[byte_storage.size() - 2].data();
+                        uint8_t* gdst = byte_storage[byte_storage.size() - 1].data();
+                        for (int h = 0; h < n_heads; h++) {
+                            const uint8_t* hsrc = src + h * 2 * head_bytes;
+                            memcpy(qdst + h * head_bytes, hsrc, head_bytes);
+                            memcpy(gdst + h * head_bytes,
+                                   hsrc + head_bytes, head_bytes);
+                        }
+                        weights.layers[l].wq = {qdst, qinfo.type};
+                        weights.layers[l].wq_gate = {gdst, qinfo.type};
+                    } else if (rows == 2 * want) {
+                        fprintf(stderr,
+                            "Error: fused Q+gate attn_q for '%s' type %d has "
+                            "incompatible dim=%d block=%zu\n",
+                            prefix.c_str(), static_cast<int>(qinfo.type),
+                            dim, blk);
+                        return false;
+                    }
+                }
+            }
+
             weights.layers[l].wk = load_tensor_raw(prefix + "attn_k.weight",
                 static_cast<int64_t>(kv_dim) * dim, !is_linear);
             weights.layers[l].wv = load_tensor_raw(prefix + "attn_v.weight",
@@ -881,8 +1050,15 @@ private:
         int dim = config.hidden_size;
         x.resize(dim);
         xb.resize(dim);
-        xb2.resize(dim);
+        // xb2 doubles as the attention output accumulator: it must hold
+        // num_heads * head_dim floats, which can exceed hidden_size
+        // (e.g. Qwen3.5: 8*256 = 2048 > 1024).
+        xb2.resize(static_cast<size_t>(dim) >
+                   static_cast<size_t>(config.num_heads) * config.head_dim
+                       ? dim
+                       : static_cast<size_t>(config.num_heads) * config.head_dim);
         q.resize(config.num_heads * config.head_dim);
+        qgate.resize(config.num_heads * config.head_dim);
         k.resize(config.kv_dim);
         v.resize(config.kv_dim);
         att.resize(static_cast<size_t>(config.num_heads) * config.max_seq_len);
@@ -925,7 +1101,8 @@ private:
             for (int l = 0; l < config.num_layers; l++) {
                 if (l < static_cast<int>(config.layer_types.size()) &&
                     config.layer_types[l] == "linear_attention") {
-                    linear_states[l].init(lin_n_v, lin_k_hd, lin_v_hd, lin_cw);
+                    linear_states[l].init(lin_n_v, lin_k_hd, lin_v_hd, lin_cw,
+                                          lin_total_k * 2 + lin_total_v);
                 }
             }
 
@@ -941,15 +1118,21 @@ private:
         }
     }
 
+    // Default conversation context when no -c is given: models advertising a
+    // longer window are auto-capped to this (raise deliberately; KV cache
+    // memory scales linearly with it)
+    static constexpr int DEFAULT_CONTEXT_CAP = 16384;
+
     void apply_context_override(int context_override) {
         if (context_override > 0 && context_override < config.max_seq_len) {
             fprintf(stderr, "Context length capped: %d -> %d\n",
                     config.max_seq_len, context_override);
             config.max_seq_len = context_override;
-        } else if (context_override == 0 && config.max_seq_len > 8192) {
+        } else if (context_override == 0 &&
+                   config.max_seq_len > DEFAULT_CONTEXT_CAP) {
             fprintf(stderr, "Context length auto-capped: %d -> %d (use -c to override)\n",
-                    config.max_seq_len, 4096);
-            config.max_seq_len = 4096;
+                    config.max_seq_len, DEFAULT_CONTEXT_CAP);
+            config.max_seq_len = DEFAULT_CONTEXT_CAP;
         }
     }
 

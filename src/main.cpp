@@ -77,10 +77,16 @@ static std::string get_cpu_name() {
 // Print CPU and GPU hardware information to stderr.
 static void print_hardware_info() {
     fprintf(stderr, "CPU:  %s\n", get_cpu_name().c_str());
-#ifdef LLM_USE_CUDA
+#ifdef LLM_USE_SYCL
+    if (sycl_backend_init()) {
+        fprintf(stderr, "GPU:  %s (SYCL)\n", sycl_device_name());
+    } else {
+        fprintf(stderr, "GPU:  (no SYCL GPU device found)\n");
+    }
+#elif defined(LLM_USE_CUDA)
     cuda_print_gpu_info();
 #else
-    fprintf(stderr, "GPU:  (not available - rebuild with -DLLM_CUDA=ON to enable)\n");
+    fprintf(stderr, "GPU:  (not available - rebuild with -DLLM_CUDA=ON or -DGPU_BACKEND=SYCL to enable)\n");
 #endif
 }
 
@@ -126,7 +132,7 @@ static void print_usage(const char* prog) {
         "  --seed <N>               Random seed (default: random)\n"
         "\n"
         "Backend options:\n"
-        "  --gpu                    Use GPU (CUDA) backend\n"
+        "  --gpu                    Use GPU backend (CUDA or SYCL, per build)\n"
         "  --cpu                    Use CPU backend (default)\n"
         "  --threads <N>            Number of CPU threads (default: auto)\n"
         "\n"
@@ -513,7 +519,14 @@ int main(int argc, char** argv) {
     // Check GPU support
     Backend backend = Backend::CPU;
     if (cfg.use_gpu) {
-#ifdef LLM_USE_CUDA
+#ifdef LLM_USE_SYCL
+        if (sycl_ready() || sycl_backend_init()) {
+            backend = Backend::SYCL;
+            fprintf(stderr, "Using SYCL GPU backend: %s\n", sycl_device_name());
+        } else {
+            fprintf(stderr, "Warning: No usable SYCL GPU found. Falling back to CPU.\n");
+        }
+#elif defined(LLM_USE_CUDA)
         if (cuda_check_gpu()) {
             backend = Backend::CUDA;
             fprintf(stderr, "Using CUDA GPU backend\n");
@@ -522,7 +535,7 @@ int main(int argc, char** argv) {
         }
 #else
         fprintf(stderr, "Warning: GPU support not compiled. "
-                "Rebuild with -DLLM_CUDA=ON. Falling back to CPU.\n");
+                "Rebuild with -DLLM_CUDA=ON or -DGPU_BACKEND=SYCL. Falling back to CPU.\n");
 #endif
     }
 
@@ -573,5 +586,8 @@ int main(int argc, char** argv) {
                 use_chat_template, cfg.no_thinking);
     }
 
+#ifdef LLM_USE_SYCL
+    sycl_backend_free();
+#endif
     return 0;
 }
