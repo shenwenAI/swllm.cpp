@@ -7,6 +7,7 @@
 // (Qwen3.5 GatedDeltaNet + attention).
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -16,6 +17,7 @@
 #include "tensor.h"
 #include "hf_loader.h"
 #include "tokenizer.h"
+#include "sampler.h"
 
 // ---- GatedDeltaNet helpers ----
 
@@ -238,6 +240,8 @@ public:
         float *gS = nullptr, *gconv = nullptr;  // per-linear-layer states
         float *gqkv = nullptr, *gz = nullptr, *gbeta = nullptr;
         float *galpha = nullptr, *gy = nullptr, *gpred = nullptr;
+        float *gq2 = nullptr, *gk2 = nullptr;   // GQA head-expansion buffers
+        bool gqa = false;
         int nfull = 0, nlin = 0;
         std::vector<int> full_slot, lin_slot;   // layer -> device buffer slot
     };
@@ -290,13 +294,12 @@ public:
             kd_h = config.linear_key_head_dim; vd_h = config.linear_value_head_dim;
             cw = config.linear_conv_kernel_dim;
             int n_kh = config.linear_num_key_heads > 0 ? config.linear_num_key_heads : n_vh;
-            if (n_vh != n_kh) {
-                // v>k head GQA expansion needs a gather kernel (9B); device path
-                // v1 requires 1:1, otherwise use the per-matmul offload/CPU path.
+            if (n_vh <= 0 || n_kh <= 0 || n_vh % n_kh) {
                 fprintf(stderr, "  SYCL device-resident forward: unsupported GDN "
                                 "v/k head ratio %d/%d, falling back\n", n_vh, n_kh);
                 return false;
             }
+            syf.gqa = (n_vh != n_kh);
             qkv_rows = 2 * n_kh * kd_h + n_vh * vd_h;
             if (n_vh <= 0 || kd_h <= 0 || vd_h <= 0 || cw <= 0) return false;
             gdim_s = static_cast<size_t>(n_vh) * kd_h * vd_h;
@@ -324,7 +327,10 @@ public:
                       && A((void**)&syf.gbeta, n_vh * 4)
                       && A((void**)&syf.galpha, n_vh * 4)
                       && A((void**)&syf.gy, static_cast<size_t>(n_vh) * vd_h * 4)
-                      && A((void**)&syf.gpred, static_cast<size_t>(n_vh) * vd_h * 4);
+                      && A((void**)&syf.gpred, static_cast<size_t>(n_vh) * vd_h * 4)
+                      && (!syf.gqa ||
+                          (A((void**)&syf.gq2, static_cast<size_t>(n_vh) * kd_h * 4) &&
+                           A((void**)&syf.gk2, static_cast<size_t>(n_vh) * kd_h * 4)));
         }
         std::vector<float> ones_host;
         if (ok) {
@@ -339,6 +345,7 @@ public:
         if (!ok) {
             // release whatever got allocated
             sy_free(syf.ones);
+            sy_free(syf.gq2); sy_free(syf.gk2);
             sy_free(syf.gpred); sy_free(syf.gy); sy_free(syf.galpha);
             sy_free(syf.gbeta); sy_free(syf.gz); sy_free(syf.gqkv);
             sy_free(syf.gconv); sy_free(syf.gS); sy_free(syf.kv);
@@ -445,11 +452,21 @@ public:
                 float* gv = syf.gqkv + (size_t)2 * n_kh_g * kd_h;
                 sy_l2norm(gq, n_kh_g, kd_h);
                 sy_l2norm(gk, n_kh_g, kd_h);
-                sy_gdn_pred(syf.gpred, S, gk, syf.galpha, nvh, kd_h, vd_h);
-                sy_gdn_update(S, gk, syf.gpred, gv, syf.gbeta, syf.galpha,
+                // GQA (e.g. 9B: 32 v-heads share 16 k-heads): expand q/k to the
+                // v-head layout with a gather; 1:1 models read the buffers direct.
+                float* qsrc = gq;
+                float* ksrc = gk;
+                if (syf.gqa) {
+                    sy_gather(syf.gq2, gq, nvh, kd_h, n_kh_g);
+                    sy_gather(syf.gk2, gk, nvh, kd_h, n_kh_g);
+                    qsrc = syf.gq2;
+                    ksrc = syf.gk2;
+                }
+                sy_gdn_pred(syf.gpred, S, ksrc, syf.galpha, nvh, kd_h, vd_h);
+                sy_gdn_update(S, ksrc, syf.gpred, gv, syf.gbeta, syf.galpha,
                               nvh, kd_h, vd_h);
                 const float qs = 1.0f / sqrtf(static_cast<float>(kd_h));
-                sy_gdn_read(syf.gy, S, gq, nvh, kd_h, vd_h, qs);
+                sy_gdn_read(syf.gy, S, qsrc, nvh, kd_h, vd_h, qs);
                 // gated RMSNorm: rmsnorm(y)*ssm_norm, then *= silu(z)
                 sy_rmsnorm(syf.gy, syf.gy,
                            lw.ssm_norm ? dnorm(lw.ssm_norm, vd_h) : syf.ones,
@@ -476,6 +493,42 @@ public:
         sy_d2h(logits.data(), syf.logits, static_cast<size_t>(V) * 4);
         sy_wait();
         return logits.data();
+    }
+
+    // Sample the next token with the top-k selection running on the GPU:
+    // returns <0 when the device-resident path is not active (callers then
+    // fall back to Sampler::sample over the host logits).
+    int gpu_sample(Sampler& sampler, const std::vector<int>& recent_tokens,
+                   const std::vector<int>& all_generated) {
+        if (!syf.active) return -1;
+        // A/B toggle for measurement: LLM_GPU_SAMPLE=0 forces host sampling.
+        static const bool disable = []() {
+            const char* e = getenv("LLM_GPU_SAMPLE");
+            return e && e[0] == '0';
+        }();
+        if (disable) return -1;
+        static constexpr int TOPK_CAP = 2048;
+        if (static_cast<int>(sy_ids_.size()) < TOPK_CAP) {
+            sy_ids_.resize(TOPK_CAP);
+            sy_vals_.resize(TOPK_CAP);
+        }
+        const int n = sy_topk(syf.logits, config.vocab_size, TOPK_CAP,
+                              sy_ids_.data(), sy_vals_.data());
+        if (n <= 0) return -1;
+        sy_ids_.resize(n);
+        sy_vals_.resize(n);
+        const int tok = sampler.sample_candidates(sy_ids_, sy_vals_,
+                                                  recent_tokens, all_generated);
+        sy_ids_.resize(TOPK_CAP);
+        sy_vals_.resize(TOPK_CAP);
+        return tok;
+    }
+    std::vector<int> sy_ids_;
+    std::vector<float> sy_vals_;
+#else
+    // No SYCL build: always fall back to host sampling.
+    int gpu_sample(Sampler&, const std::vector<int>&, const std::vector<int>&) {
+        return -1;
     }
 #endif
 

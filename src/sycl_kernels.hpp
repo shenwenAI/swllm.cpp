@@ -96,3 +96,8 @@ void sy_gdn_update(void* S, const float* k, const float* pred, const float* v,
                    const float* beta, const float* g, int nh, int kd, int vd);
 void sy_gdn_read(void* y, const float* S, const float* q, int nh, int kd, int vd,
                  float scale);
+
+int sy_topk(const float* logits, int V, int cap, int* ids_host, float* vals_host);
+// dst[h*cols+i] = src[(h/(rows/groups))*cols+i]: expand `groups` rows to
+// `rows` rows by repeat-interleave (GQA key/query head -> v-head layout).
+void sy_gather(void* dst, const float* src, int rows, int cols, int groups);

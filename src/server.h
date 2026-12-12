@@ -1834,7 +1834,9 @@ static std::string server_generate(Model& model, Sampler& sampler,
     for (int i = 0; i < max_tokens; i++) {
         float* logits = (i == 0) ? model.logits.data()
                                   : model.forward(recent.back(), pos - 1);
-        int next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
+        int next = model.gpu_sample(sampler, recent, all_generated_tokens);
+        if (next < 0)
+            next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
         if (model.tokenizer.is_eos_token(next)) { saw_eos = true; break; }
         recent.push_back(next);
         if (static_cast<int>(recent.size()) > recent_window)
@@ -1873,7 +1875,9 @@ static void server_generate_stream(
     for (int i = 0; i < max_tokens; i++) {
         float* logits = (i == 0) ? model.logits.data()
                                   : model.forward(recent.back(), pos - 1);
-        int next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
+        int next = model.gpu_sample(sampler, recent, all_generated_tokens);
+        if (next < 0)
+            next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
         if (model.tokenizer.is_eos_token(next)) { saw_eos = true; break; }
         recent.push_back(next);
         if (static_cast<int>(recent.size()) > recent_window)

@@ -551,3 +551,138 @@ void sy_gdn_read(void* y_, const float* S, const float* q, int nh, int kd, int v
         y[idx[0]] = acc * scale;
     });
 }
+
+// ---- GPU top-k logits (histogram-threshold + gather) ----
+// Returns the `cap` largest (value,id) pairs of a device fp32 logits array,
+// compacted to host buffers. Three tiny D2H reads, no full-vocab copy/sort
+// on the host. Exact up to the superset guarantee the sampler needs
+// (penalties only demote, so a generous cap is a safe superset of the
+// post-penalty top-k).
+// Top-k logits on device via histogram threshold + gather, using only TWO
+// host round-trips (DPC++ queue.wait() busy-spins CPU, so minimizing syncs is
+// what actually lowers decode CPU).  Buffers are laid out so related values
+// are contiguous:
+//   d_sc : [bins:TOPK_BINS][max bits][gmax...]            (read1 = bins+max)
+//   d_out: [n][ids:cap][vals:cap]                         (read2 = all three)
+static void* d_topk_scratch = nullptr;   // ints: bins+max, then floats: gmax
+static int   d_topk_scr_n = 0;           // gmax capacity (floats)
+constexpr int TOPK_BINS = 4096;
+constexpr float TOPK_SPAN = 160.0f;
+
+int sy_topk(const float* logits, int V, int cap, int* ids_host, float* vals_host) {
+    if (V <= 0 || cap <= 0) return 0;
+    if (cap > 4096) cap = 4096;
+    const int ngroups = (V + 255) / 256;
+    if (d_topk_scr_n < ngroups || !d_topk_scratch) {
+        if (d_topk_scratch) sycl::free(d_topk_scratch, *g_queue);
+        size_t bytes = (size_t)(TOPK_BINS + 1) * 4 + (size_t)ngroups * 4;
+        d_topk_scratch = sycl::malloc_device(bytes, *g_queue);
+        d_topk_scr_n = ngroups;
+    }
+    int*   d_bins = static_cast<int*>(d_topk_scratch);
+    float* d_max  = reinterpret_cast<float*>(d_bins + TOPK_BINS);
+    float* d_gmax = d_max + 1;
+
+    static void* d_out = nullptr; static int d_out_cap = 0;
+    if (d_out_cap < cap) {
+        if (d_out) sycl::free(d_out, *g_queue);
+        // [n:1][ids:cap][vals:cap]
+        d_out = sycl::malloc_device((size_t)(1 + 2 * cap) * 4, *g_queue);
+        d_out_cap = cap;
+    }
+    int*   d_n    = static_cast<int*>(d_out);
+    int*   d_ids  = d_n + 1;
+    float* d_vals = reinterpret_cast<float*>(d_ids + cap);
+
+    g_queue->memset(d_bins, 0, (size_t)TOPK_BINS * 4);
+    g_queue->memset(d_n, 0, 4);
+
+    // 1. per-group max, then global max (no host sync)
+    g_queue->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t)ngroups * 256), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> it) {
+            const int g = it.get_group(0), tid = it.get_local_id(0);
+            int i = g * 256 + tid;
+            float v = (i < V) ? logits[i] : -1e30f;
+            v = sycl::reduce_over_group(it.get_group(), v, sycl::maximum<float>());
+            if (tid == 0) d_gmax[g] = v;
+        });
+    g_queue->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> it) {
+            const int tid = it.get_local_id(0);
+            float v = -1e30f;
+            for (int i = tid; i < ngroups; i += 256) v = sycl::fmax(v, d_gmax[i]);
+            v = sycl::reduce_over_group(it.get_group(), v, sycl::maximum<float>());
+            if (tid == 0) d_max[0] = v;
+        });
+
+    // 2. histogram over [max-SPAN, max] (device reads max, no host needed yet)
+    g_queue->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t)ngroups * 256), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> it) {
+            const int i = it.get_global_id(0);
+            if (i >= V) return;
+            float x = logits[i];
+            float hi = d_max[0];
+            if (x >= hi - TOPK_SPAN) {
+                int b = static_cast<int>((x - (hi - TOPK_SPAN)) / TOPK_SPAN * TOPK_BINS);
+                if (b >= TOPK_BINS) b = TOPK_BINS - 1;
+                if (b < 0) b = 0;
+                using AR = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                            sycl::memory_scope::device,
+                                            sycl::access::address_space::global_space>;
+                AR(d_bins[b]).fetch_add(1);
+            }
+        });
+
+    // READ #1: bins + max in one shot (contiguous)
+    int host_sc[TOPK_BINS + 1];
+    g_queue->memcpy(host_sc, d_bins, (size_t)(TOPK_BINS + 1) * 4).wait();
+    float hi;
+    { int bits = host_sc[TOPK_BINS]; memcpy(&hi, &bits, 4); }
+    const float lo_edge = hi - TOPK_SPAN;
+    float t = lo_edge;
+    {
+        long acc = 0;
+        for (int b = TOPK_BINS - 1; b >= 0; b--) {
+            acc += host_sc[b];
+            if (acc >= cap) { t = lo_edge + (float)b * (TOPK_SPAN / TOPK_BINS); break; }
+        }
+    }
+
+    // 3. gather all logits >= t (clamped to cap slots)
+    g_queue->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t)ngroups * 256), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> it) {
+            const int i = it.get_global_id(0);
+            if (i >= V) return;
+            float x = logits[i];
+            if (x >= t) {
+                using AR2 = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                             sycl::memory_scope::device,
+                                             sycl::access::address_space::global_space>;
+                int pos = AR2(*d_n).fetch_add(1);
+                if (pos < cap) { d_ids[pos] = i; d_vals[pos] = x; }
+            }
+        });
+
+    // READ #2: n + ids + vals in one contiguous copy
+    static int host_out[1 + 2 * 4096];
+    g_queue->memcpy(host_out, d_n, (size_t)(1 + 2 * cap) * 4).wait();
+    int n = host_out[0];
+    if (n > cap) n = cap;   // overshot ties; any subset is valid
+    const int* g_ids = host_out + 1;
+    const float* g_vals = reinterpret_cast<const float*>(host_out + 1 + cap);
+    for (int i = 0; i < n; i++) { ids_host[i] = g_ids[i]; vals_host[i] = g_vals[i]; }
+    return n;
+}
+
+void sy_gather(void* dst, const float* src, int rows, int cols, int groups) {
+    float* d = static_cast<float*>(dst);
+    const int ratio = rows / groups;
+    g_queue->parallel_for(static_cast<size_t>(rows) * cols, [=](sycl::id<1> idx) {
+        const int j = idx[0] % cols, h = idx[0] / cols;
+        d[idx[0]] = src[(static_cast<size_t>(h / ratio) * cols) + j];
+    });
+}

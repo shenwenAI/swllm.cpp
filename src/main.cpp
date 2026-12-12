@@ -308,7 +308,9 @@ static void generate(Model& model, Sampler& sampler, const std::string& prompt,
         }
 
         // Sample next token with both recent tokens and all generated tokens
-        next_token = sampler.sample(logits_ptr, model.config.vocab_size, recent_tokens, all_generated_tokens);
+        next_token = model.gpu_sample(sampler, recent_tokens, all_generated_tokens);
+        if (next_token < 0)
+            next_token = sampler.sample(logits_ptr, model.config.vocab_size, recent_tokens, all_generated_tokens);
 
         // Check for EOS
         if (model.tokenizer.is_eos_token(next_token)) {
