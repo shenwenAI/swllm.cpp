@@ -243,7 +243,7 @@ public:
 #endif
     }
 
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
     // ---- Device-resident forward state (v2 GPU pipeline) ----
     // Activations, KV cache mirror (full-attention layers only) and GDN
     // recurrent states live on the GPU.  One token = one async submission
@@ -273,7 +273,9 @@ public:
     }
 
     bool init_sycl_forward() {
-        if (compute.backend != Backend::SYCL || !sycl_backend_init()) return false;
+        if (compute.backend != Backend::SYCL && compute.backend != Backend::CUDA)
+            return false;
+        if (!sycl_backend_init()) return false;
         const int dim = config.hidden_size, hd = config.head_dim;
         const int nh = config.num_heads, nkv = config.num_kv_heads;
         // Gate the device pipeline on things it actually implements:
@@ -545,7 +547,7 @@ public:
     std::vector<int> sy_ids_;
     std::vector<float> sy_vals_;
 #else
-    // No SYCL build: always fall back to host sampling.
+    // Host-only build: always fall back to host sampling.
     int gpu_sample(Sampler&, const std::vector<int>&, const std::vector<int>&) {
         return -1;
     }
@@ -555,7 +557,7 @@ public:
     void clear_state() {
         kv_cache.clear();
         for (auto& s : linear_states) s.clear();
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
         if (syf.active) {
             if (syf.gS)
                 sy_zero(syf.gS, static_cast<size_t>(syf.nlin) *
@@ -612,7 +614,7 @@ public:
 
     // Run forward pass for a single token at position pos
     float* forward(int token, int pos) {
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
         if (syf.active) return forward_sycl(token, pos);
 #endif
         int dim = config.hidden_size;
@@ -1477,8 +1479,9 @@ private:
             // per-head prediction storage so the head loop can run in parallel
             gdn_pred.resize(static_cast<size_t>(lin_n_v) * lin_v_hd);
         }
-#ifdef LLM_USE_SYCL
-        if (compute.backend == Backend::SYCL && !syf.active)
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
+        if ((compute.backend == Backend::SYCL || compute.backend == Backend::CUDA)
+            && !syf.active)
             init_sycl_forward();
 #endif
     }

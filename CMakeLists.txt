@@ -40,7 +40,7 @@ endif()
 if(LLM_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    list(APPEND LLM_SOURCES src/cuda_kernels.cu)
+    list(APPEND LLM_SOURCES src/cuda_kernels.cu src/cuda_sy.cu)
     message(STATUS "CUDA enabled: ${CUDAToolkit_VERSION}")
 
     # Pass host-compiler warning/optimisation flags through nvcc so that the

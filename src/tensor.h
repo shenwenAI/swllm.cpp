@@ -528,7 +528,7 @@ inline const char* backend_name(Backend b) {
     return "unknown";
 }
 
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
 #include "sycl_kernels.hpp"
 #endif
 
