@@ -26,6 +26,27 @@
 #include "tokenizer.h"
 #include "model.h"
 
+#include <cstdlib>
+
+// Portable temp directory (Windows runners have no /tmp): returns a base
+// path ending in a separator. Forward slashes work with fopen/_mkdir on
+// Windows, so the POSIX branch keeps using them too.
+static std::string tmp_dir() {
+#ifdef _WIN32
+    const char* d = getenv("TEMP");
+    if (!d) d = getenv("TMP");
+    if (!d) d = ".";
+    std::string s(d);
+    if (!s.empty() && s.back() != '/' && s.back() != '\\') s += '/';
+    return s;
+#else
+    return "/tmp/";
+#endif
+}
+static std::string tmp_file(const std::string& name) {
+    return tmp_dir() + name;
+}
+
 // ---- System configuration display ----
 
 // Return CPU brand string (best-effort, cross-platform).
@@ -2034,7 +2055,8 @@ void test_safetensors_parse() {
     memcpy(buf.data() + 8 + header_len, data, 24);
 
     // Write to temp file
-    const char* tmp_path = "/tmp/test_safetensors.safetensors";
+    std::string tmp_path_s = tmp_file("test_safetensors.safetensors");
+    const char* tmp_path = tmp_path_s.c_str();
     FILE* f = fopen(tmp_path, "wb");
     ASSERT_TRUE(f != nullptr);
     fwrite(buf.data(), 1, buf.size(), f);
@@ -2160,7 +2182,8 @@ void test_hf_config_parsing() {
     TEST(hf_config_parsing);
 
     // Create a minimal config.json
-    const char* config_path = "/tmp/test_hf_config.json";
+    std::string config_path_s = tmp_file("test_hf_config.json");
+    const char* config_path = config_path_s.c_str();
     const char* config_json = R"({
         "architectures": ["Qwen3ForCausalLM"],
         "model_type": "qwen3",
@@ -2241,7 +2264,8 @@ void test_qwen35_config() {
     // Test HF config architecture mapping for Qwen3.5
     HFModelConfig hf_cfg;
     // Simulate qwen3_5_text model type
-    const char* config_path = "/tmp/test_qwen35_config.json";
+    std::string config_path_s = tmp_file("test_qwen35_config.json");
+    const char* config_path = config_path_s.c_str();
     const char* config_json = R"({
         "architectures": ["Qwen3_5ForCausalLM"],
         "model_type": "qwen3_5_text",
@@ -2282,7 +2306,8 @@ void test_qwen35_moe_config() {
     TEST(qwen35_moe_config);
 
     // Test MoE config parsing
-    const char* config_path = "/tmp/test_qwen35moe_config.json";
+    std::string config_path_s = tmp_file("test_qwen35moe_config.json");
+    const char* config_path = config_path_s.c_str();
     const char* config_json = R"({
         "architectures": ["Qwen3_5MoeForCausalLM"],
         "model_type": "qwen3_5_moe_text",
@@ -2338,7 +2363,8 @@ void test_qwen35_vl_nested_config() {
     TEST(qwen35_vl_nested_config);
 
     // Test VL model with nested text_config
-    const char* config_path = "/tmp/test_qwen35vl_config.json";
+    std::string config_path_s = tmp_file("test_qwen35vl_config.json");
+    const char* config_path = config_path_s.c_str();
     const char* config_json = R"({
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "model_type": "qwen3_5",
@@ -2707,8 +2733,10 @@ void test_hf_multifile_file_idx() {
     auto buf1 = make_st_buf("tensor_b", d1);
 
     // Write to temp files
-    const char* p0 = "/tmp/test_shard0.safetensors";
-    const char* p1 = "/tmp/test_shard1.safetensors";
+    std::string p0_s = tmp_file("test_shard0.safetensors");
+    const char* p0 = p0_s.c_str();
+    std::string p1_s = tmp_file("test_shard1.safetensors");
+    const char* p1 = p1_s.c_str();
     FILE* f = fopen(p0, "wb");
     ASSERT_TRUE(f != nullptr);
     fwrite(buf0.data(), 1, buf0.size(), f); fclose(f);
@@ -2745,7 +2773,8 @@ void test_hf_index_json_parsing() {
     TEST(hf_index_json_parsing);
 
     // Create a temporary directory structure with index.json
-    const char* dir = "/tmp/test_hf_index_dir";
+    std::string dir_s = tmp_file("test_hf_index_dir");
+    const char* dir = dir_s.c_str();
 #ifdef _WIN32
     _mkdir(dir);
 #else
