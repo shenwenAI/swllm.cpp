@@ -229,6 +229,20 @@ public:
     // mutex; 96 spinning worker threads fighting that mutex made CUDA
     // decode 27x SLOWER than single-threaded on A100). Pure-CPU loops
     // (attention dot products, GDN recurrence) keep full parallelism.
+    // Debug aid (SWLLM_DEBUG_VEC=1): fingerprint a vector so the CPU and device
+    // forwards of the same token can be diffed without dumping megabytes.
+    void dbg_vec(const char* tag, const float* p, size_t n) const {
+        static const bool on = getenv("SWLLM_DEBUG_VEC") != nullptr;
+        if (!on || !p) return;
+        double s = 0, q = 0; int am = 0;
+        for (size_t i = 0; i < n; i++) {
+            s += p[i]; q += (double)p[i] * p[i];
+            if (p[i] > p[am]) am = (int)i;
+        }
+        fprintf(stderr, "[vecdbg] %-8s n=%zu sum=%.5f rms=%.5f argmax=%d val=%.5f\n",
+                tag, n, s, sqrt(q / (double)n), am, p[am]);
+    }
+
     inline int region_threads() const {
 #ifdef LLM_USE_OPENMP
         // GPU backends: device calls serialize on a mutex, and spinning
@@ -243,7 +257,7 @@ public:
 #endif
     }
 
-#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
     // ---- Device-resident forward state (v2 GPU pipeline) ----
     // Activations, KV cache mirror (full-attention layers only) and GDN
     // recurrent states live on the GPU.  One token = one async submission
@@ -273,7 +287,8 @@ public:
     }
 
     bool init_sycl_forward() {
-        if (compute.backend != Backend::SYCL && compute.backend != Backend::CUDA)
+        if (compute.backend != Backend::SYCL && compute.backend != Backend::CUDA &&
+            compute.backend != Backend::VULKAN)
             return false;
         if (!sycl_backend_init()) return false;
         const int dim = config.hidden_size, hd = config.head_dim;
@@ -282,10 +297,10 @@ public:
         // neox-style rope (Qwen family), non-MoE, float-ish weight types.
         if (!config.rope_neox || config.is_moe || hd <= 0) return false;
         auto ok_t = [](GGMLType t) {
-            // F32/F16/BF16 everywhere; K-quant GEMV kernels exist on CUDA.
+            // F32/F16/BF16 everywhere; K-quant GEMV kernels exist on CUDA/Vulkan.
             if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16)
                 return true;
-#ifdef LLM_USE_CUDA
+#if defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
             return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q5_K;
 #else
             return false;
@@ -531,6 +546,8 @@ public:
                 weights.output.type, V, dim);
         sy_d2h(logits.data(), syf.logits, static_cast<size_t>(V) * 4);
         sy_wait();
+        dbg_vec("h_dev", (const float*)syf.x, dim);
+        dbg_vec("logits_dev", logits.data(), V);
         return logits.data();
     }
 
@@ -575,7 +592,7 @@ public:
     void clear_state() {
         kv_cache.clear();
         for (auto& s : linear_states) s.clear();
-#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
         if (syf.active) {
             if (syf.gS)
                 sy_zero(syf.gS, static_cast<size_t>(syf.nlin) *
@@ -632,7 +649,7 @@ public:
 
     // Run forward pass for a single token at position pos
     float* forward(int token, int pos) {
-#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
         if (syf.active) return forward_sycl(token, pos);
 #endif
         int dim = config.hidden_size;
@@ -955,8 +972,10 @@ public:
                         config.rms_norm_eps);
 
         // Output projection to vocab
+        dbg_vec("h_cpu", x.data(), dim);
         compute.matmul_transposed_q(logits.data(), x.data(), weights.output,
                                     config.vocab_size, dim);
+        dbg_vec("logits_cpu", logits.data(), config.vocab_size);
 
         return logits.data();
     }
@@ -1308,10 +1327,15 @@ private:
                 weights.layers[l].ssm_norm = load_tensor(prefix + "ssm_norm.weight", -1, true);
             }
 
-            // Load standard attention weights (may exist even for linear attention
-            // layers if converted from QKV format)
+            // Load standard attention weights.  On a linear_attention (GDN) layer
+            // these genuinely do not exist, so `optional` must be true there --
+            // the third argument is optional, not "expected", and used to be
+            // inverted, which printed 4 warnings per GDN layer on every load.
+            // expected_elements is -1 for attn_q because Qwen3.5 fuses query+gate
+            // into it (2x the rows); the split below validates that shape and
+            // errors if it is incompatible.
             weights.layers[l].wq = load_tensor_raw(prefix + "attn_q.weight",
-                static_cast<int64_t>(n_heads) * head_dim * dim, !is_linear);
+                -1, is_linear);
 
             // Qwen3.5 full-attention layers store a fused query+gate in
             // attn_q.weight with rows interleaved per head:
@@ -1361,11 +1385,11 @@ private:
             }
 
             weights.layers[l].wk = load_tensor_raw(prefix + "attn_k.weight",
-                static_cast<int64_t>(kv_dim) * dim, !is_linear);
+                static_cast<int64_t>(kv_dim) * dim, is_linear);
             weights.layers[l].wv = load_tensor_raw(prefix + "attn_v.weight",
-                static_cast<int64_t>(kv_dim) * dim, !is_linear);
+                static_cast<int64_t>(kv_dim) * dim, is_linear);
             weights.layers[l].wo = load_tensor_raw(prefix + "attn_output.weight",
-                static_cast<int64_t>(dim) * n_heads * head_dim, !is_linear);
+                static_cast<int64_t>(dim) * n_heads * head_dim, is_linear);
 
             // Load QKV biases (optional, used by Qwen3-style models)
             weights.layers[l].bq = load_tensor(prefix + "attn_q.bias",
@@ -1497,9 +1521,9 @@ private:
             // per-head prediction storage so the head loop can run in parallel
             gdn_pred.resize(static_cast<size_t>(lin_n_v) * lin_v_hd);
         }
-#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
-        if ((compute.backend == Backend::SYCL || compute.backend == Backend::CUDA)
-            && !syf.active)
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
+        if ((compute.backend == Backend::SYCL || compute.backend == Backend::CUDA ||
+             compute.backend == Backend::VULKAN) && !syf.active)
             init_sycl_forward();
 #endif
     }

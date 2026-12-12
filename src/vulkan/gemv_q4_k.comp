@@ -1,0 +1,70 @@
+// Q4_K GEMV: {d,dmin fp16; scales[12]; qs[128]} = 144 bytes / 256 elems.
+//
+// Canonical GGML nibble packing (llama.cpp quantize_row_q4_K_ref):
+//     q[l] = L[j + l] | (L[j + l + 32] << 4)   for j = 0,64,128,192; l = 0..31
+// i.e. byte l of each 32-byte chunk holds element l in the LOW nibble and
+// element l+32 in the HIGH nibble -- NOT two adjacent elements as in Q4_0.
+// Element e -> byte (e/64)*32 + (e%32), nibble select = (e%64) >= 32.
+//
+// Each lane owns e = lane*8 .. +7, which stays inside one 32-element sub-block
+// (so its scale/min pair is constant) and inside one nibble-half of a chunk.
+//
+// off_0 = out, off_1 = x, off_2 = w    n_a = N, n_b = K
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void q4k_sc_min(uint scb, uint is, float d, float dm, out float d1, out float m1) {
+    if (is < 4u) {
+        d1 = d * float(ld8(scb + is) & 63u);
+        m1 = dm * float(ld8(scb + is + 4u) & 63u);
+    } else {
+        d1 = d * ((ld8(scb + is + 4u) & 0x0Fu) | ((ld8(scb + is - 4u) >> 6u) << 4u));
+        m1 = dm * ((ld8(scb + is + 4u) >> 4u) | ((ld8(scb + is) >> 6u) << 4u));
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 8u + seg_id();
+    uint lane = seg_lane();
+    uint N = pc.n_a, K = pc.n_b;
+    uint crow = min(row, N - 1u);
+    uint nb = K / 256u;
+    uint wrow = pc.off_2 + crow * nb * 144u;
+
+    uint e0 = lane * 8u;
+    uint sub = e0 / 32u;
+    uint qoff = (e0 / 64u) * 32u + (e0 % 32u);
+    uint nsh = ((e0 % 64u) < 32u) ? 0u : 4u;
+    // qoff is a multiple of 8 and 144 is a multiple of 4, so this lane's 8 bytes
+    // are one aligned pair of words: 2 loads instead of 8 byte extractions.
+    // +4 words = the 16-byte d/dmin/scales header before qs
+    uint qw = (pc.off_2 >> 2u) + crow * nb * 36u + 4u + qoff / 4u;   // 144B = 36 words
+    uint xw = (pc.off_1 >> 2u) + e0;
+
+    float acc = 0.0;
+    for (uint p = 0u; p < nb; p++) {
+        uint blk = wrow + p * 144u;
+        uint dw = bu.u[blk >> 2u];
+        float d = f16tof(dw & 0xFFFFu);
+        float dm = f16tof(dw >> 16u);
+        float d1, m1;
+        q4k_sc_min(blk + 4u, sub, d, dm, d1, m1);
+        uint w0 = bu.u[qw + p * 36u];
+        uint w1 = bu.u[qw + p * 36u + 1u];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            uint src = (i < 4u) ? w0 : w1;
+            uint q = (src >> (nsh + (i & 3u) * 8u)) & 0xFu;
+            acc += (d1 * float(q) - m1) * bfa.f[xw + p * 256u + i];
+        }
+    }
+
+    acc = seg32_sum(acc);
+    if (lane == 0u && row < N) stF(pc.off_0 + row * 4u, acc);
+}

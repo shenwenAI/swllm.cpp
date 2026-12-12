@@ -1,0 +1,30 @@
+// In-place softmax over one row of T scores, one workgroup (128 lanes) per head.
+// Port of attn_softmax_kernel from src/cuda_sy.cu.
+//
+// off_0 = scores, n_a = T       grid.x = nheads
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint T = pc.n_a;
+    uint rb = pc.off_0 + h * T * 4u;
+
+    float m = -1e30;
+    for (uint t = gl_LocalInvocationID.x; t < T; t += 128u)
+        m = max(m, ldF(rb + t * 4u));
+    float mx = wg_max(m);
+
+    float ssum = 0.0;
+    for (uint t = gl_LocalInvocationID.x; t < T; t += 128u) {
+        float e = exp(ldF(rb + t * 4u) - mx);
+        stF(rb + t * 4u, e);
+        ssum += e;
+    }
+    float tot = wg_sum(ssum);
+    float inv = 1.0 / tot;
+    for (uint t = gl_LocalInvocationID.x; t < T; t += 128u)
+        stF(rb + t * 4u, ldF(rb + t * 4u) * inv);
+}

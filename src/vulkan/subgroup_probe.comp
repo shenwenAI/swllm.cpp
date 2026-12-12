@@ -1,0 +1,27 @@
+// Runtime verification of subgroup arithmetic.
+//
+// Do not trust VkPhysicalDeviceSubgroupProperties or gl_SubgroupSize.  On Intel
+// Gen8-10 (ANV's vec4 backend, e.g. UHD 630) the driver reports subgroupSize 32
+// and a correct-looking gl_SubgroupID/gl_SubgroupInvocationID, but executes at
+// SIMD16 and reduces over only 16 lanes: subgroupAdd of lane ids 0..31 yields
+// 120 for the first half instead of 496.  The result is silently wrong GEMVs.
+//
+// So the backend runs this kernel and checks the answer: every 32-lane segment
+// must sum its lane ids to 0+1+...+31 = 496.  Only then is the subgroup path
+// enabled; otherwise all reductions use the shared-memory butterfly, which is
+// correct on every driver.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    uint lane = idx & 31u;
+    stF(pc.off_0 + idx * 4u, seg32_sum(float(lane)));
+    stF(pc.off_0 + 1024u + idx * 4u, float(gl_SubgroupSize));
+}

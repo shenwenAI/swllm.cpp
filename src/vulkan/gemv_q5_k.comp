@@ -1,0 +1,68 @@
+// Q5_K GEMV: {d,dmin fp16; scales[12]; qh[32]; ql nibbles[128]} = 176 bytes / 256.
+//
+// The 4 low bits use the same l / l+32 nibble pairing as Q4_K (see that file);
+// the 5th bit lives in qh[e%32], bit 2*(e/64) + ((e%64)/32).  qh's 32 bytes are
+// shared by all four 64-element groups, which is why the bit index -- not the
+// byte index -- carries the group.  Sub-block scales are packed like Q4_K.
+//
+// off_0 = out, off_1 = x, off_2 = w    n_a = N, n_b = K
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void q5k_sc_min(uint scb, uint is, float d, float dm, out float d1, out float m1) {
+    if (is < 4u) {
+        d1 = d * float(ld8(scb + is) & 63u);
+        m1 = dm * float(ld8(scb + is + 4u) & 63u);
+    } else {
+        d1 = d * ((ld8(scb + is + 4u) & 0x0Fu) | ((ld8(scb + is - 4u) >> 6u) << 4u));
+        m1 = dm * ((ld8(scb + is + 4u) >> 4u) | ((ld8(scb + is) >> 6u) << 4u));
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 8u + seg_id();
+    uint lane = seg_lane();
+    uint N = pc.n_a, K = pc.n_b;
+    uint crow = min(row, N - 1u);
+    uint nb = K / 256u;
+    uint wrow = pc.off_2 + crow * nb * 176u;
+
+    uint e0 = lane * 8u;
+    uint sub = e0 / 32u;
+    uint qoff = (e0 / 64u) * 32u + (e0 % 32u);
+    uint nsh = ((e0 % 64u) < 32u) ? 0u : 4u;
+    uint l0 = e0 % 32u;
+    uint bit = (e0 / 64u) * 2u + (e0 % 64u) / 32u;
+    // 176B block = 44 words; ql at +48B (word 12), qh at +16B (word 4).  Both
+    // runs start on a multiple of 8 bytes, so each lane needs 2 aligned words.
+    uint roww = (pc.off_2 >> 2u) + crow * nb * 44u;
+    uint qw = roww + 12u + qoff / 4u;
+    uint hw = roww + 4u + l0 / 4u;
+    uint xw = (pc.off_1 >> 2u) + e0;
+
+    float acc = 0.0;
+    for (uint p = 0u; p < nb; p++) {
+        uint blk = wrow + p * 176u;
+        uint dw = bu.u[blk >> 2u];
+        float d = f16tof(dw & 0xFFFFu);
+        float dm = f16tof(dw >> 16u);
+        float d1, m1;
+        q5k_sc_min(blk + 4u, sub, d, dm, d1, m1);
+        uint b0 = bu.u[qw + p * 44u], b1 = bu.u[qw + p * 44u + 1u];
+        uint h0 = bu.u[hw + p * 44u], h1 = bu.u[hw + p * 44u + 1u];
+        for (uint i = 0u; i < 8u; i++) {
+            uint q = ((i < 4u ? b0 : b1) >> (nsh + (i & 3u) * 8u)) & 0xFu;
+            uint hb = ((i < 4u ? h0 : h1) >> ((i & 3u) * 8u + bit)) & 1u;
+            acc += (d1 * float(q + (hb != 0u ? 16u : 0u)) - m1) * bfa.f[xw + p * 256u + i];
+        }
+    }
+
+    acc = seg32_sum(acc);
+    if (lane == 0u && row < N) stF(pc.off_0 + row * 4u, acc);
+}

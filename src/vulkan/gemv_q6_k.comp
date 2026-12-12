@@ -1,0 +1,54 @@
+// Q6_K GEMV: {ql nibbles[128]; qh 2-bits[64]; sc int8[16]; d fp16} = 210 bytes / 256.
+//
+// Canonical GGML layout (llama.cpp dequantize_row_q6_K), for element e:
+//   h = e/128 (128-element half), r = e%128, p = r/32 (0..3), l = r%32
+//   ql byte = 64h + (p&1)*32 + l   low nibble for p<2, high nibble for p>=2
+//   qh byte = 32h + l              2 bits at shift p*2
+//   sc index = 8h + l/16 + 2p      (signed, shared by 16 consecutive elements)
+//   value = d * sc * ((ql_nib | (qh2 << 4)) - 32)
+// A lane's 8 elements share h and p, and l stays inside one 16-wide scale run.
+//
+// off_0 = out, off_1 = x, off_2 = w    n_a = N, n_b = K
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.x * 8u + seg_id();
+    uint lane = seg_lane();
+    uint N = pc.n_a, K = pc.n_b;
+    uint crow = min(row, N - 1u);
+    uint nb = K / 256u;
+    uint wrow = pc.off_2 + crow * nb * 210u;
+
+    uint e0 = lane * 8u;
+    uint h = e0 / 128u, r = e0 % 128u, p = r / 32u, l0 = r % 32u;
+    uint qoff = h * 64u + (p & 1u) * 32u + l0;
+    uint nsh = (p >= 2u) ? 4u : 0u;
+    uint hoff = h * 32u + l0;
+    uint hsh = p * 2u;
+    uint sidx = h * 8u + l0 / 16u + 2u * p;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        uint blk = wrow + b * 210u;
+        float d = f16tof(ld16(blk + 208u));
+        float sc = float(sd8(blk + 192u + sidx));
+        uint xb = pc.off_1 + (b * 256u + e0) * 4u;
+        for (uint i = 0u; i < 8u; i++) {
+            uint q = (ld8(blk + qoff + i) >> nsh) & 0xFu;
+            q |= ((ld8(blk + 128u + hoff + i) >> hsh) & 3u) << 4u;
+            // signed: q is 0..63 and the bias is -32, so this must not be
+            // computed in uint (4294967264 would come out for q < 32)
+            acc += d * sc * float(int(q) - 32) * ldF(xb + i * 4u);
+        }
+    }
+
+    acc = seg32_sum(acc);
+    if (lane == 0u && row < N) stF(pc.off_0 + row * 4u, acc);
+}

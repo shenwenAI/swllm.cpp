@@ -1,0 +1,37 @@
+// Row norm: one workgroup (128 lanes) per row.
+// mode 0 = RMSNorm  out[i] = in[i] * rsqrt(mean(in^2)+eps) * w[i]
+// mode 1 = L2 norm  in[i] *= rsqrt(sum(in^2) + 1e-6)   (in == out)
+// Port of rmsnorm_kernel / l2norm_kernel from src/cuda_sy.cu.
+//
+// off_0 = out, off_1 = in, off_2 = norm weight (mode 0)
+// n_a = n (elements per row), n_b = rows, n_c = mode, fl_a = eps
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint n = pc.n_a;
+    uint mode = pc.n_c;
+    uint base = (pc.off_1 >> 2u) + row * n;
+    uint ob = (pc.off_0 >> 2u) + row * n;
+    uint wb = pc.off_2 >> 2u;
+
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 128u) {
+        float v = bfa.f[base + i];
+        ss += v * v;
+    }
+    ss = wg_sum(ss);
+
+    float scale = (mode == 0u)
+        ? inversesqrt(ss / float(n) + pc.fl_a)
+        : inversesqrt(ss + 1e-6);
+
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 128u) {
+        float v = bfa.f[base + i] * scale;
+        if (mode == 0u) v *= bfa.f[wb + i];
+        bfa.f[ob + i] = v;
+    }
+}

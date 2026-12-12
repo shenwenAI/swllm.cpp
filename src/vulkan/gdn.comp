@@ -1,0 +1,50 @@
+// GatedDeltaNet recurrent state, three modes in one pipeline (per-head slab
+// S is [kd][vd], row-major).  Port of gdn_pred/update/read_kernel.
+//
+// mode 0 pred    off_0=pred off_1=S off_2=k off_3=g    n_a=nh*vd n_b=kd n_c=vd
+// mode 1 update  off_0=S(in) off_1=k off_2=pred off_3=v off_4=beta off_5=g
+//                n_a=nh*kd n_b=kd n_c=vd
+// mode 2 read    off_0=y off_1=S off_2=q               n_a=nh*vd n_b=kd n_c=vd fl_a=scale
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint mode = pc.n_d;
+    uint kd = pc.n_b, vd = pc.n_c;
+
+    if (mode == 0u) {
+        if (j >= pc.n_a) return;
+        uint jj = j % vd, h = j / vd;
+        uint Sb = pc.off_1 + h * kd * vd * 4u;
+        uint kb = pc.off_2 + h * kd * 4u;
+        float acc = 0.0;
+        for (uint i = 0u; i < kd; i++)
+            acc += ldF(Sb + (i * vd + jj) * 4u) * ldF(kb + i * 4u);
+        stF(pc.off_0 + j * 4u, acc * exp(ldF(pc.off_3 + h * 4u)));
+    } else if (mode == 1u) {
+        if (j >= pc.n_a) return;
+        uint i = j % kd, h = j / kd;
+        uint Sb = pc.off_0 + h * kd * vd * 4u + i * vd * 4u;
+        float d = exp(ldF(pc.off_5 + h * 4u));
+        float ki = ldF(pc.off_1 + (h * kd + i) * 4u);
+        float b = ldF(pc.off_4 + h * 4u);
+        uint vbb = pc.off_3 + h * vd * 4u;
+        uint preb = pc.off_2 + h * vd * 4u;
+        for (uint jj = 0u; jj < vd; jj++) {
+            float u = (ldF(vbb + jj * 4u) - ldF(preb + jj * 4u)) * b;
+            stF(Sb + jj * 4u, ldF(Sb + jj * 4u) * d + ki * u);
+        }
+    } else {
+        if (j >= pc.n_a) return;
+        uint jj = j % vd, h = j / vd;
+        uint Sb = pc.off_1 + h * kd * vd * 4u;
+        uint qb = pc.off_2 + h * kd * 4u;
+        float acc = 0.0;
+        for (uint i = 0u; i < kd; i++)
+            acc += ldF(Sb + (i * vd + jj) * 4u) * ldF(qb + i * 4u);
+        stF(pc.off_0 + j * 4u, acc * pc.fl_a);
+    }
+}
