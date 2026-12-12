@@ -42,3 +42,57 @@ bool sycl_matmul_gemv(float* out, const float* x, const void* w_host,
 
 // Free all device allocations (weights cache + scratch).
 void sycl_backend_free();
+
+// ---- v2: fully device-resident forward ----
+// All pointers are USM device pointers owned by the caller (Model).  Ops are
+// enqueued on the in-order queue and DO NOT synchronize: a whole token is
+// submitted as one stream of work and synced once via sy_wait(), so the CPU
+// stays idle while the GPU drains the pipeline.  Host<->device transfers are
+// explicit (sy_h2d / sy_d2h) once per token.
+bool  sy_ready();                                   // device-resident path usable
+void* sy_alloc(size_t bytes);                       // nullptr on failure
+void  sy_free(void* p);
+void  sy_zero(void* p, size_t bytes);               // async memset
+void  sy_h2d(void* dst, const void* src, size_t bytes);   // async
+void  sy_d2h(void* dst, const void* src, size_t bytes);   // async
+void  sy_wait();                                    // drain queue; throws on error
+void* sy_weight(const void* host, size_t bytes);    // lazily upload, cached by ptr
+
+// out[N] = W[N,K] @ x[K]; x,out device fp32; w device in ggml_type.
+void sy_gemv(void* out, const float* x, const void* w, int ggml_type, int N, int K);
+// out row r = rmsnorm(in row r) * w[n]; w device fp32 [n], shared across rows.
+void sy_rmsnorm(void* out, const float* in, const float* w, int rows, int n, float eps);
+// in-place l2 normalize rows (FLA eps=1e-6).
+void sy_l2norm(void* a, int rows, int n);
+void sy_add(void* out, const float* a, const float* b, int n);       // out=a+b
+void sy_bias_add(void* a, const float* bias, int n);                 // a += bias[n] (broadcast)
+void sy_mul_rows(void* a, const float* w, int rows, int cols);       // a[r][c] *= w[c]
+void sy_gate_sigmoid(void* y, const float* g, int n);                // y *= sigmoid(g)
+void sy_gate_silu(void* y, const float* g, int n);                   // y *= silu(g)
+void sy_silu_mul(void* a, const float* b, int n);                    // a = silu(a)*b
+void sy_softplus(void* a, int n);                                    // a = log1p(exp(a))
+void sy_sigmoid(void* a, int n);                                     // a = sigmoid(a)
+void sy_neg_exp_mul(void* g, const float* a_log, int n);             // g[h] = -exp(A_log[h]) * g[h]
+// neox-style partial rope on fp32 device buffers; freqs device [rot/2].
+void sy_rope(void* q, void* k, int nq, int nk, int head_dim, int rot,
+             int pos, const float* freqs);
+// attention over device kv cache (layout [T][kv_dim] per layer, fp32):
+//   scores[h][t] = dot(q[h], kv_k[t][kvh])*scale  (t=0..T-1)
+void sy_attn_scores(void* scores, const float* q, const float* kv_k,
+                    int nheads, int kv_mul, int head_dim, int kv_dim, int T, float scale);
+void sy_attn_softmax(void* scores, int nheads, int T);
+void sy_attn_av(void* out, const float* scores, const float* kv_v,
+                int nheads, int kv_mul, int head_dim, int kv_dim, int T);
+// depthwise causal conv1d over full mixed_qkv + SiLU, in place;
+// state [channels][width] device, weights device fp32 [channels][width].
+void sy_conv_gdn(void* qkv, float* state, const float* wdev, int channels, int width);
+// GDN delta-rule per head (S slab [kd*vd], g = log-decay per head):
+//   pred[j]   = exp(g[h]) * sum_i S[i][j]*k[i]
+//   S[i][j]   = S[i][j]*exp(g[h]) + k[i]*(v[j]-pred[j])*beta[h]
+//   y[j]      = scale * sum_i S[i][j]*q[i]
+void sy_gdn_pred(void* pred, const float* S, const float* k, const float* g,
+                 int nh, int kd, int vd);
+void sy_gdn_update(void* S, const float* k, const float* pred, const float* v,
+                   const float* beta, const float* g, int nh, int kd, int vd);
+void sy_gdn_read(void* y, const float* S, const float* q, int nh, int kd, int vd,
+                 float scale);

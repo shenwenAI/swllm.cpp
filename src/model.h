@@ -222,10 +222,284 @@ public:
 
     explicit Model(Backend backend) : compute(backend) {}
 
+#ifdef LLM_USE_SYCL
+    // ---- Device-resident forward state (v2 GPU pipeline) ----
+    // Activations, KV cache mirror (full-attention layers only) and GDN
+    // recurrent states live on the GPU.  One token = one async submission
+    // with a single sync at the end (embedding H2D in, logits D2H out).
+    struct SyFwd {
+        bool active = false;
+        float *x = nullptr, *xb = nullptr, *xb2 = nullptr;
+        float *q = nullptr, *k = nullptr, *v = nullptr, *qgate = nullptr;
+        float *hb = nullptr, *hb2 = nullptr;
+        float *scores = nullptr, *logits = nullptr, *freqs = nullptr;
+        float *ones = nullptr;                      // fallback norm weight
+        float *kv = nullptr;                    // [nfull][max_seq][kv_dim] k|v
+        float *gS = nullptr, *gconv = nullptr;  // per-linear-layer states
+        float *gqkv = nullptr, *gz = nullptr, *gbeta = nullptr;
+        float *galpha = nullptr, *gy = nullptr, *gpred = nullptr;
+        int nfull = 0, nlin = 0;
+        std::vector<int> full_slot, lin_slot;   // layer -> device buffer slot
+    };
+    SyFwd syf;
+
+    static size_t sy_wq_bytes(const QuantWeight& w, int N, int K) {
+        size_t blk = ggml_block_size(w.type), bsz = ggml_type_size(w.type);
+        if (blk == 0 || bsz == 0 || (size_t)K % blk) return 0;
+        return static_cast<size_t>(N) * (static_cast<size_t>(K) / blk) * bsz;
+    }
+
+    bool init_sycl_forward() {
+        if (compute.backend != Backend::SYCL || !sycl_backend_init()) return false;
+        const int dim = config.hidden_size, hd = config.head_dim;
+        const int nh = config.num_heads, nkv = config.num_kv_heads;
+        // Gate the device pipeline on things it actually implements:
+        // neox-style rope (Qwen family), non-MoE, float-ish weight types.
+        if (!config.rope_neox || config.is_moe || hd <= 0) return false;
+        auto ok_t = [](GGMLType t) {
+            return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
+        };
+        if (!ok_t(weights.output.type)) return false;
+        for (auto& lw : weights.layers) {
+            for (const QuantWeight* w : {&lw.wq, &lw.wq_gate, &lw.wk, &lw.wv,
+                                         &lw.wo, &lw.w_gate, &lw.w_up, &lw.w_down,
+                                         &lw.w_qkv, &lw.w_attn_gate, &lw.w_ssm_beta,
+                                         &lw.w_ssm_alpha, &lw.w_ssm_out}) {
+                if (w->valid() && !ok_t(w->type)) return false;
+            }
+        }
+        const size_t nqb = static_cast<size_t>(nh) * hd;          // query rows
+        const size_t kvd = static_cast<size_t>(config.kv_dim);
+        const size_t MS = static_cast<size_t>(config.max_seq_len);
+        // slot maps
+        syf.full_slot.assign(config.num_layers, -1);
+        syf.lin_slot.assign(config.num_layers, -1);
+        int fs = 0, ls = 0;
+        size_t gdim_s = 0, gconv_s = 0;   // per linear layer element counts
+        int n_vh = 0, kd_h = 0, vd_h = 0, qkv_rows = 0, cw = 0;
+        for (int l = 0; l < config.num_layers; l++) {
+            bool linear = config.layer_types.size() > (size_t)l &&
+                          config.layer_types[l] == "linear_attention" &&
+                          !weights.layers[l].wq.valid();
+            if (linear) syf.lin_slot[l] = ls++;
+            else syf.full_slot[l] = fs++;
+        }
+        syf.nfull = fs; syf.nlin = ls;
+        if (ls > 0) {
+            n_vh = config.linear_num_value_heads > 0 ? config.linear_num_value_heads : 0;
+            kd_h = config.linear_key_head_dim; vd_h = config.linear_value_head_dim;
+            cw = config.linear_conv_kernel_dim;
+            int n_kh = config.linear_num_key_heads > 0 ? config.linear_num_key_heads : n_vh;
+            if (n_vh != n_kh) {
+                // v>k head GQA expansion needs a gather kernel (9B); device path
+                // v1 requires 1:1, otherwise use the per-matmul offload/CPU path.
+                fprintf(stderr, "  SYCL device-resident forward: unsupported GDN "
+                                "v/k head ratio %d/%d, falling back\n", n_vh, n_kh);
+                return false;
+            }
+            qkv_rows = 2 * n_kh * kd_h + n_vh * vd_h;
+            if (n_vh <= 0 || kd_h <= 0 || vd_h <= 0 || cw <= 0) return false;
+            gdim_s = static_cast<size_t>(n_vh) * kd_h * vd_h;
+            gconv_s = static_cast<size_t>(qkv_rows) * cw;
+        }
+        auto A = [&](void** p, size_t bytes) {
+            *p = sy_alloc(bytes); return *p != nullptr;
+        };
+        bool ok = true;
+        ok = ok && A((void**)&syf.x, dim * 4) && A((void**)&syf.xb, dim * 4)
+            && A((void**)&syf.xb2, nqb * 4)
+            && A((void**)&syf.q, nqb * 4) && A((void**)&syf.qgate, nqb * 4)
+            && A((void**)&syf.k, kvd * 4) && A((void**)&syf.v, kvd * 4)
+            && A((void**)&syf.hb, config.intermediate_size * 4)
+            && A((void**)&syf.hb2, config.intermediate_size * 4)
+            && A((void**)&syf.scores, static_cast<size_t>(nh) * MS * 4)
+            && A((void**)&syf.logits, config.vocab_size * 4);
+        if (ok && fs > 0)
+            ok = A((void**)&syf.kv, static_cast<size_t>(fs) * MS * kvd * 2 * 4);
+        if (ok && ls > 0) {
+            ok = ok && A((void**)&syf.gS, static_cast<size_t>(ls) * gdim_s * 4)
+                      && A((void**)&syf.gconv, static_cast<size_t>(ls) * gconv_s * 4)
+                      && A((void**)&syf.gqkv, qkv_rows * 4)
+                      && A((void**)&syf.gz, static_cast<size_t>(n_vh) * vd_h * 4)
+                      && A((void**)&syf.gbeta, n_vh * 4)
+                      && A((void**)&syf.galpha, n_vh * 4)
+                      && A((void**)&syf.gy, static_cast<size_t>(n_vh) * vd_h * 4)
+                      && A((void**)&syf.gpred, static_cast<size_t>(n_vh) * vd_h * 4);
+        }
+        std::vector<float> ones_host;
+        if (ok) {
+            ok = A((void**)&syf.freqs, rope_freqs.size() * 4)
+               && A((void**)&syf.ones, dim * 4);
+            if (ok) {
+                sy_h2d(syf.freqs, rope_freqs.data(), rope_freqs.size() * 4);
+                ones_host.assign(dim, 1.0f);
+                sy_h2d(syf.ones, ones_host.data(), dim * 4);
+            }
+        }
+        if (!ok) {
+            // release whatever got allocated
+            sy_free(syf.ones);
+            sy_free(syf.gpred); sy_free(syf.gy); sy_free(syf.galpha);
+            sy_free(syf.gbeta); sy_free(syf.gz); sy_free(syf.gqkv);
+            sy_free(syf.gconv); sy_free(syf.gS); sy_free(syf.kv);
+            sy_free(syf.freqs); sy_free(syf.logits); sy_free(syf.scores);
+            sy_free(syf.hb2); sy_free(syf.hb); sy_free(syf.v); sy_free(syf.k);
+            sy_free(syf.qgate); sy_free(syf.q); sy_free(syf.xb2);
+            sy_free(syf.xb); sy_free(syf.x);
+            fprintf(stderr, "  SYCL device-resident forward: out of device memory, "
+                            "falling back\n");
+            return false;
+        }
+        if (syf.gS) sy_zero(syf.gS, static_cast<size_t>(ls) * gdim_s * 4);
+        if (syf.gconv) sy_zero(syf.gconv, static_cast<size_t>(ls) * gconv_s * 4);
+        sy_wait();
+        syf.active = true;
+        fprintf(stderr, "  SYCL device-resident forward: active (%.0f MB on GPU)\n",
+                (static_cast<double>(sy_wq_bytes(weights.output, config.vocab_size, dim))
+                 + (double)(syf.nfull ? MS * kvd * 2 * 4ull * syf.nfull : 0)
+                 + (double)(syf.nlin ? (gdim_s + 0) * 4ull * syf.nlin : 0)
+                 + (double)config.vocab_size * 4) / (1024.0 * 1024.0));
+        return true;
+    }
+
+    void* dqw(const QuantWeight& w, int N, int K) {
+        return sy_weight(w.data, sy_wq_bytes(w, N, K));
+    }
+    float* dnorm(float* p, int n) { return static_cast<float*>(sy_weight(p, (size_t)n * 4)); }
+
+    float* forward_sycl(int token, int pos) {
+        const int dim = config.hidden_size, hd = config.head_dim;
+        const int nh = config.num_heads, nkv = config.num_kv_heads;
+        const int kv_mul = nh / nkv;
+        const int nq = nh * hd, kvd = config.kv_dim;
+        const int MS = config.max_seq_len, V = config.vocab_size;
+        const float eps = config.rms_norm_eps;
+        const float attn_scale = 1.0f / sqrtf(static_cast<float>(hd));
+        // int dims for GDN (fixed per model)
+        const int n_kh_g = config.linear_num_key_heads > 0
+                               ? config.linear_num_key_heads
+                               : config.linear_num_value_heads;
+        const int kd_h = config.linear_key_head_dim, vd_h = config.linear_value_head_dim;
+        const int qkv_rows = 2 * n_kh_g * kd_h
+                             + config.linear_num_value_heads * vd_h;
+        const int cw = config.linear_conv_kernel_dim;
+        sy_h2d(syf.x, weights.token_embd + static_cast<size_t>(token) * dim,
+               static_cast<size_t>(dim) * 4);
+        for (int l = 0; l < config.num_layers; l++) {
+            const LayerWeights& lw = weights.layers[l];
+            sy_rmsnorm(syf.xb, syf.x, dnorm(lw.attn_norm, dim), 1, dim, eps);
+            const bool full = (lw.layer_type != "linear_attention") || lw.wq.valid();
+            if (full) {
+                sy_gemv(syf.q, syf.xb, dqw(lw.wq, nq, dim), lw.wq.type, nq, dim);
+                const bool gated = lw.wq_gate.valid();
+                if (gated)
+                    sy_gemv(syf.qgate, syf.xb, dqw(lw.wq_gate, nq, dim),
+                            lw.wq_gate.type, nq, dim);
+                sy_gemv(syf.k, syf.xb, dqw(lw.wk, kvd, dim), lw.wk.type, kvd, dim);
+                sy_gemv(syf.v, syf.xb, dqw(lw.wv, kvd, dim), lw.wv.type, kvd, dim);
+                if (lw.bq) sy_bias_add(syf.q, dnorm(lw.bq, nq), nq);
+                if (lw.bk) sy_bias_add(syf.k, dnorm(lw.bk, kvd), kvd);
+                if (lw.bv) sy_bias_add(syf.v, dnorm(lw.bv, kvd), kvd);
+                if (lw.attn_q_norm)
+                    sy_rmsnorm(syf.q, syf.q, dnorm(lw.attn_q_norm, hd), nh, hd, eps);
+                if (lw.attn_k_norm)
+                    sy_rmsnorm(syf.k, syf.k, dnorm(lw.attn_k_norm, hd), nkv, hd, eps);
+                sy_rope(syf.q, syf.k, nq, kvd, hd, config.rope_dim, pos, syf.freqs);
+                float* kb = syf.kv + ((size_t)syf.full_slot[l] * 2 * MS + pos) * kvd;
+                float* vb = kb + (size_t)MS * kvd;
+                sy_h2d(kb, syf.k, kvd * 4);            // device->device write
+                sy_h2d(vb, syf.v, kvd * 4);
+                const int T = pos + 1;
+                sy_attn_scores(syf.scores, syf.q,
+                               syf.kv + (size_t)syf.full_slot[l] * 2 * MS * kvd,
+                               nh, kv_mul, hd, kvd, T, attn_scale);
+                sy_attn_softmax(syf.scores, nh, T);
+                sy_attn_av(syf.xb2, syf.scores,
+                           syf.kv + ((size_t)syf.full_slot[l] * 2 + 1) * MS * kvd,
+                           nh, kv_mul, hd, kvd, T);
+                if (gated) sy_gate_sigmoid(syf.xb2, syf.qgate, nq);
+                sy_gemv(syf.xb, syf.xb2, dqw(lw.wo, dim, nq), lw.wo.type, dim, nq);
+                sy_add(syf.x, syf.x, syf.xb, dim);
+            } else if (lw.w_qkv.valid() && config.linear_num_value_heads > 0) {
+                const int gi = syf.lin_slot[l];
+                const int nvh = config.linear_num_value_heads;
+                float* S = syf.gS + (size_t)gi * nvh * kd_h * vd_h;
+                float* cst = syf.gconv + (size_t)gi * qkv_rows * cw;
+                sy_gemv(syf.gqkv, syf.xb, dqw(lw.w_qkv, qkv_rows, dim),
+                        lw.w_qkv.type, qkv_rows, dim);
+                sy_gemv(syf.gz, syf.xb, dqw(lw.w_attn_gate, nvh * vd_h, dim),
+                        lw.w_attn_gate.type, nvh * vd_h, dim);
+                sy_gemv(syf.gbeta, syf.xb, dqw(lw.w_ssm_beta, nvh, dim),
+                        lw.w_ssm_beta.type, nvh, dim);
+                sy_gemv(syf.galpha, syf.xb, dqw(lw.w_ssm_alpha, nvh, dim),
+                        lw.w_ssm_alpha.type, nvh, dim);
+                sy_conv_gdn(syf.gqkv, cst, dnorm(lw.ssm_conv1d_data, qkv_rows * cw),
+                            qkv_rows, cw);
+                sy_sigmoid(syf.gbeta, nvh);
+                if (lw.ssm_dt_bias)
+                    sy_add(syf.galpha, syf.galpha, dnorm(lw.ssm_dt_bias, nvh), nvh);
+                sy_softplus(syf.galpha, nvh);
+                sy_neg_exp_mul(syf.galpha, dnorm(lw.ssm_a, nvh), nvh);
+                float* gq = syf.gqkv;
+                float* gk = syf.gqkv + (size_t)n_kh_g * kd_h;
+                float* gv = syf.gqkv + (size_t)2 * n_kh_g * kd_h;
+                sy_l2norm(gq, n_kh_g, kd_h);
+                sy_l2norm(gk, n_kh_g, kd_h);
+                sy_gdn_pred(syf.gpred, S, gk, syf.galpha, nvh, kd_h, vd_h);
+                sy_gdn_update(S, gk, syf.gpred, gv, syf.gbeta, syf.galpha,
+                              nvh, kd_h, vd_h);
+                const float qs = 1.0f / sqrtf(static_cast<float>(kd_h));
+                sy_gdn_read(syf.gy, S, gq, nvh, kd_h, vd_h, qs);
+                // gated RMSNorm: rmsnorm(y)*ssm_norm, then *= silu(z)
+                sy_rmsnorm(syf.gy, syf.gy,
+                           lw.ssm_norm ? dnorm(lw.ssm_norm, vd_h) : syf.ones,
+                           nvh, vd_h, eps);
+                sy_gate_silu(syf.gy, syf.gz, nvh * vd_h);
+                sy_gemv(syf.xb, syf.gy, dqw(lw.w_ssm_out, dim, nvh * vd_h),
+                        lw.w_ssm_out.type, dim, nvh * vd_h);
+                sy_add(syf.x, syf.x, syf.xb, dim);
+            }
+            // FFN
+            sy_rmsnorm(syf.xb, syf.x, dnorm(lw.ffn_norm, dim), 1, dim, eps);
+            sy_gemv(syf.hb, syf.xb, dqw(lw.w_gate, config.intermediate_size, dim),
+                    lw.w_gate.type, config.intermediate_size, dim);
+            sy_gemv(syf.hb2, syf.xb, dqw(lw.w_up, config.intermediate_size, dim),
+                    lw.w_up.type, config.intermediate_size, dim);
+            sy_silu_mul(syf.hb, syf.hb2, config.intermediate_size);
+            sy_gemv(syf.xb, syf.hb, dqw(lw.w_down, dim, config.intermediate_size),
+                    lw.w_down.type, dim, config.intermediate_size);
+            sy_add(syf.x, syf.x, syf.xb, dim);
+        }
+        sy_rmsnorm(syf.x, syf.x, dnorm(weights.output_norm, dim), 1, dim, eps);
+        sy_gemv(syf.logits, syf.x, dqw(weights.output, V, dim),
+                weights.output.type, V, dim);
+        sy_d2h(logits.data(), syf.logits, static_cast<size_t>(V) * 4);
+        sy_wait();
+        return logits.data();
+    }
+#endif
+
     // Clear all recurrent state (KV cache + linear attention states)
     void clear_state() {
         kv_cache.clear();
         for (auto& s : linear_states) s.clear();
+#ifdef LLM_USE_SYCL
+        if (syf.active) {
+            if (syf.gS)
+                sy_zero(syf.gS, static_cast<size_t>(syf.nlin) *
+                                config.linear_num_value_heads *
+                                config.linear_key_head_dim *
+                                config.linear_value_head_dim * 4);
+            if (syf.gconv)
+                sy_zero(syf.gconv, static_cast<size_t>(syf.nlin) *
+                                (2 * config.linear_num_key_heads *
+                                 config.linear_key_head_dim +
+                                 config.linear_num_value_heads *
+                                 config.linear_value_head_dim) *
+                                config.linear_conv_kernel_dim * 4);
+            sy_wait();
+        }
+#endif
     }
 
     bool load(const std::string& model_path, int context_override = 0) {
@@ -266,6 +540,9 @@ public:
 
     // Run forward pass for a single token at position pos
     float* forward(int token, int pos) {
+#ifdef LLM_USE_SYCL
+        if (syf.active) return forward_sycl(token, pos);
+#endif
         int dim = config.hidden_size;
         int kv_dim = config.kv_dim;
         int head_dim = config.head_dim;
@@ -442,6 +719,9 @@ public:
                 //    (conv weights: [conv_width, qkv_dim] dequantized, channel
                 //    c at offset c * conv_width)
                 if (ls.conv_width > 0 && lw.ssm_conv1d_data) {
+#ifdef LLM_USE_OPENMP
+                    #pragma omp parallel for schedule(static)
+#endif
                     for (int d = 0; d < qkv_dim; d++) {
                         float* cs = ls.channel_conv(d);
                         // Shift history left by 1, insert current value
@@ -475,6 +755,10 @@ public:
                 //      q, k = l2norm(q, k); q *= 1/sqrt(k_hd)
                 //      S *= exp(g); u = (v - Sᵀk) * beta; S += k ⊗ u; y = Sᵀq
                 const float qs = 1.0f / sqrtf(static_cast<float>(k_hd));
+                // Heads own disjoint state slabs and pred/y slices -> parallel
+#ifdef LLM_USE_OPENMP
+                #pragma omp parallel for schedule(static)
+#endif
                 for (int h = 0; h < n_v_heads; h++) {
                     float* S = ls.head_state(h);
                     int k_head = n_v_heads > n_k_heads
@@ -496,13 +780,14 @@ public:
                     float beta_h = gdn_beta[h];
 
                     // Decay the state, then prediction with decayed state
+                    float* pred_h = gdn_pred.data() + h * v_hd;
                     for (int j = 0; j < v_hd; j++) {
                         float sum = 0.0f;
                         for (int i = 0; i < k_hd; i++) {
                             S[i * v_hd + j] *= decay;
                             sum += S[i * v_hd + j] * kh[i];
                         }
-                        gdn_pred[j] = (vh[j] - sum * kn) * beta_h;
+                        pred_h[j] = (vh[j] - sum * kn) * beta_h;
                     }
 
                     // State update: S[i][j] += k[i] * u[j]
@@ -510,7 +795,7 @@ public:
                         float* Si = S + i * v_hd;
                         float ki = kh[i] * kn;
                         for (int j = 0; j < v_hd; j++) {
-                            Si[j] += ki * gdn_pred[j];
+                            Si[j] += ki * pred_h[j];
                         }
                     }
 
@@ -530,6 +815,9 @@ public:
                 //    (ssm_norm is per-head [v_hd], shared across heads)
                 {
                     float eps = config.rms_norm_eps;
+#ifdef LLM_USE_OPENMP
+                    #pragma omp parallel for schedule(static)
+#endif
                     for (int h = 0; h < n_v_heads; h++) {
                         float* yh = gdn_y.data() + h * v_hd;
                         float ss = 0.0f;
@@ -1114,8 +1402,13 @@ private:
             gdn_dt.resize(lin_n_v);
             gdn_y.resize(lin_total_v);
             gdn_conv_out.resize(lin_total_v);
-            gdn_pred.resize(lin_v_hd);
+            // per-head prediction storage so the head loop can run in parallel
+            gdn_pred.resize(static_cast<size_t>(lin_n_v) * lin_v_hd);
         }
+#ifdef LLM_USE_SYCL
+        if (compute.backend == Backend::SYCL && !syf.active)
+            init_sycl_forward();
+#endif
     }
 
     // Default conversation context when no -c is given: models advertising a
