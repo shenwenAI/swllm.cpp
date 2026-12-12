@@ -17,6 +17,9 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <thread>
+#include <atomic>
+#include <mutex>
 
 #ifdef _WIN32
 #  include <winsock2.h>
@@ -201,14 +204,33 @@ static void http_send(socket_t fd, const std::string& status,
 }
 
 // Send streaming Server-Sent Events (SSE) lines to client.
-static void sse_send(socket_t fd, const std::string& data) {
+// Returns false when the client disconnected mid-stream, so the caller can
+// abort generation instead of burning the model on a dead socket.
+static bool sse_send(socket_t fd, const std::string& data) {
     std::string line = "data: " + data + "\n\n";
+    size_t sent = 0;
+    while (sent < line.size()) {
 #ifdef _WIN32
-    send(fd, line.c_str(), static_cast<int>(line.size()), 0);
+        int n = send(fd, line.c_str() + sent,
+                     static_cast<int>(line.size() - sent), 0);
 #else
-    send(fd, line.c_str(), line.size(), 0);
+        ssize_t n = send(fd, line.c_str() + sent, line.size() - sent, 0);
 #endif
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
 }
+
+// ---- Concurrency guards ----
+// The accept loop spawns a thread per connection.  The model holds mutable
+// inference state (KV cache, activation buffers) and must be used by one
+// request at a time; non-model routes (web UI, /v1/models, /health) run
+// fully in parallel.  g_active_conns caps concurrent handlers so a client
+// flood can't exhaust memory on thread stacks.
+static std::mutex g_model_mtx;
+static std::atomic<int> g_active_conns{0};
+static constexpr int MAX_CONCURRENT_CONNS = 32;
 
 // ---- Authorization helpers ----
 
@@ -546,6 +568,9 @@ pre code{background:transparent;padding:0}
 .dots span:nth-child(2){animation-delay:.2s}
 .dots span:nth-child(3){animation-delay:.4s}
 @keyframes dot{0%,80%,100%{transform:scale(.5);opacity:.4}40%{transform:scale(1);opacity:1}}
+.thinkbox{margin:0 0 8px;border-left:3px solid var(--accent);padding:4px 10px;background:var(--bg);border-radius:0 8px 8px 0;font-size:.85rem;opacity:.9}
+.thinkbox summary{cursor:pointer;user-select:none;color:var(--accent);font-weight:600}
+.thinkbox .thinktxt{margin-top:6px;color:var(--muted,#9aa)}
 .toast{position:fixed;bottom:18px;right:18px;background:var(--card);color:var(--text);padding:10px 18px;border-radius:8px;border-left:4px solid var(--accent);font-size:.82rem;z-index:999;box-shadow:0 4px 16px rgba(0,0,0,.4);animation:fadein .2s}
 @keyframes fadein{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 ::-webkit-scrollbar{width:5px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
@@ -754,6 +779,29 @@ function fmt(s){
   s=s.replace(/\*(.+?)\*/g,'<em>$1</em>');
   s=s.replace(/\n/g,'<br>');
   return s;
+}
+// Render an assistant message; extracts the model's thinking blocks into a
+// collapsible panel.  An unclosed block at end-of-stream stays in the panel
+// while still streaming.  Tag strings are built at runtime so this source
+// never contains literal closing-angle sequences that would clash with the
+// C++ raw-string or the enclosing <script> block.
+function renderAsst(bubble,text){
+  var OP='<'+'think>',CL='<'+'/think>';
+  var ans='',th='',i=0;
+  while(i<text.length){
+    var s=text.indexOf(OP,i);
+    if(s<0){ans+=text.slice(i);break;}
+    ans+=text.slice(i,s);
+    var e=text.indexOf(CL,s+OP.length);
+    if(e<0){th+=text.slice(s+OP.length);break;}
+    th+=text.slice(s+OP.length,e);i=e+CL.length;
+  }
+  var lbl={en:'Thinking',zh:'思考过程',ja:'思考プロセス'}[curLang]||'Thinking';
+  var h='';
+  if(th.trim())h+='<details class="thinkbox"><summary>'+lbl+'</summary><div class="thinktxt">'+fmt(th.trim())+'</div></details>';
+  if(ans.trim())h+=fmt(ans);
+  else if(!th.trim())h+=fmt(ans);
+  bubble.innerHTML=h;
 }
 function toast(msg,dur){
   var d=document.createElement('div');d.className='toast';d.textContent=msg;
@@ -988,7 +1036,7 @@ async function send(){
         try{
           var j=JSON.parse(d);
           var delta=j.choices&&j.choices[0]&&j.choices[0].delta;
-          if(delta&&delta.content){aiText+=delta.content;bubble.innerHTML=fmt(aiText);scrollBottom();}
+          if(delta&&delta.content){aiText+=delta.content;renderAsst(bubble,aiText);scrollBottom();}
           if(delta&&delta.tool_calls){
             if(Array.isArray(delta.tool_calls))toolCalls=delta.tool_calls;
           }
@@ -1632,7 +1680,8 @@ static std::string server_generate(Model& model, Sampler& sampler,
                                    const std::string& prompt,
                                    int max_tokens,
                                    int* out_prompt_tokens = nullptr,
-                                   int* out_gen_tokens    = nullptr) {
+                                   int* out_gen_tokens    = nullptr,
+                                   bool* out_eos = nullptr) {
     model.kv_cache.clear();
 
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
@@ -1648,12 +1697,13 @@ static std::string server_generate(Model& model, Sampler& sampler,
     std::vector<int> recent;
     const int recent_window = 64;
     std::vector<int> all_generated_tokens;
+    bool saw_eos = false;
 
     for (int i = 0; i < max_tokens; i++) {
         float* logits = (i == 0) ? model.logits.data()
                                   : model.forward(recent.back(), pos - 1);
         int next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
-        if (model.tokenizer.is_eos_token(next)) break;
+        if (model.tokenizer.is_eos_token(next)) { saw_eos = true; break; }
         recent.push_back(next);
         if (static_cast<int>(recent.size()) > recent_window)
             recent.erase(recent.begin());
@@ -1663,6 +1713,7 @@ static std::string server_generate(Model& model, Sampler& sampler,
     }
 
     if (out_gen_tokens) *out_gen_tokens = static_cast<int>(recent.size());
+    if (out_eos) *out_eos = saw_eos;
     return output;
 }
 
@@ -1671,7 +1722,8 @@ static std::string server_generate(Model& model, Sampler& sampler,
 static void server_generate_stream(
     Model& model, Sampler& sampler,
     const std::string& prompt, int max_tokens,
-    std::function<bool(const std::string&)> callback)
+    std::function<bool(const std::string&)> callback,
+    bool* out_eos = nullptr)
 {
     model.kv_cache.clear();
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
@@ -1682,20 +1734,22 @@ static void server_generate_stream(
     std::vector<int> recent;
     const int recent_window = 64;
     std::vector<int> all_generated_tokens;
+    bool saw_eos = false;
 
     for (int i = 0; i < max_tokens; i++) {
         float* logits = (i == 0) ? model.logits.data()
                                   : model.forward(recent.back(), pos - 1);
         int next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
-        if (model.tokenizer.is_eos_token(next)) break;
+        if (model.tokenizer.is_eos_token(next)) { saw_eos = true; break; }
         recent.push_back(next);
         if (static_cast<int>(recent.size()) > recent_window)
             recent.erase(recent.begin());
         all_generated_tokens.push_back(next);
         std::string tok = model.tokenizer.decode(next);
-        if (!callback(tok)) break;
+        if (!callback(tok)) break;   // client disconnected -> stop early
         pos++;
     }
+    if (out_eos) *out_eos = saw_eos;
 }
 
 // Handle a single client connection.
@@ -1825,6 +1879,100 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
         return;
     }
 
+    // ---- GET /health – liveness probe (no auth, no model access) ----
+    if (method == "GET" && path == "/health") {
+        http_send(client_fd, "200 OK", "application/json",
+                  "{\"status\":\"ok\",\"active_connections\":" +
+                  std::to_string(g_active_conns.load()) + "}");
+        CLOSE_SOCKET(client_fd);
+        return;
+    }
+
+    // ---- POST /v1/completions – legacy text completion API ----
+    if (method == "POST" && path == "/v1/completions") {
+        std::string prompt = json_get_str(body, "prompt");
+        if (prompt.empty()) {
+            http_send(client_fd, "400 Bad Request", "application/json",
+                      "{\"error\":{\"message\":\"'prompt' is required and "
+                      "must be a string\",\"type\":\"invalid_request_error\"}}");
+            CLOSE_SOCKET(client_fd);
+            return;
+        }
+        int max_tokens = static_cast<int>(json_get_num(body, "max_tokens", 16));
+        if (max_tokens <= 0 || max_tokens > model.config.max_seq_len)
+            max_tokens = 16;
+        bool stream = json_get_bool(body, "stream", false);
+        float temperature = static_cast<float>(
+            json_get_num(body, "temperature", sampler.config.temperature));
+        float top_p = static_cast<float>(
+            json_get_num(body, "top_p", sampler.config.top_p));
+
+        std::lock_guard<std::mutex> model_lock(g_model_mtx);
+        Sampler req_sampler = sampler;
+        req_sampler.config.temperature = temperature;
+        req_sampler.config.top_p       = top_p;
+
+        long ts = static_cast<long>(time(nullptr));
+        std::string model_id = json_escape(cfg.model_name);
+        std::string chunk_id = "cmpl-" + std::to_string(ts);
+
+        if (stream) {
+            std::string stream_hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Connection: keep-alive\r\n\r\n";
+#ifdef _WIN32
+            send(client_fd, stream_hdr.c_str(),
+                 static_cast<int>(stream_hdr.size()), 0);
+#else
+            send(client_fd, stream_hdr.c_str(), stream_hdr.size(), 0);
+#endif
+            bool saw_eos = false;
+            server_generate_stream(model, req_sampler, prompt, max_tokens,
+                [&](const std::string& tok) -> bool {
+                    std::string c =
+                        "{\"id\":\"" + chunk_id + "\","
+                        "\"object\":\"text_completion\","
+                        "\"created\":" + std::to_string(ts) + ","
+                        "\"model\":\"" + model_id + "\","
+                        "\"choices\":[{\"index\":0,\"text\":\""
+                        + json_escape(tok) + "\",\"finish_reason\":null}]}";
+                    return sse_send(client_fd, c);
+                }, &saw_eos);
+            std::string done =
+                "{\"id\":\"" + chunk_id + "\","
+                "\"object\":\"text_completion\","
+                "\"created\":" + std::to_string(ts) + ","
+                "\"model\":\"" + model_id + "\","
+                "\"choices\":[{\"index\":0,\"text\":\"\","
+                "\"finish_reason\":" +
+                std::string(saw_eos ? "\"stop\"" : "\"length\"") + "}]}";
+            sse_send(client_fd, done);
+            sse_send(client_fd, "[DONE]");
+        } else {
+            int pt = 0, gt = 0;
+            bool saw_eos = false;
+            std::string text = server_generate(model, req_sampler, prompt,
+                                               max_tokens, &pt, &gt, &saw_eos);
+            std::string resp =
+                "{\"id\":\"" + chunk_id + "\","
+                "\"object\":\"text_completion\","
+                "\"created\":" + std::to_string(ts) + ","
+                "\"model\":\"" + model_id + "\","
+                "\"choices\":[{\"index\":0,\"text\":\"" + json_escape(text) +
+                "\",\"logprobs\":null,\"finish_reason\":" +
+                std::string(saw_eos ? "\"stop\"" : "\"length\"") + "}],"
+                "\"usage\":{\"prompt_tokens\":" + std::to_string(pt) +
+                ",\"completion_tokens\":" + std::to_string(gt) +
+                ",\"total_tokens\":" + std::to_string(pt + gt) + "}}";
+            http_send(client_fd, "200 OK", "application/json", resp);
+        }
+        CLOSE_SOCKET(client_fd);
+        return;
+    }
+
     // ---- GET /v1/upnp – UPnP port mapping status ----
     if (method == "GET" && path == "/v1/upnp") {
         std::string resp = "{\"enabled\":" +
@@ -1852,6 +2000,17 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
 
     // ---- POST /v1/tools/execute – server-side tool execution ----
     if (method == "POST" && path == "/v1/tools/execute") {
+        // These tools run shell commands / code / file I/O on the host.
+        // Never expose them unauthenticated, even when other /v1 routes
+        // would accept an empty key.
+        if (cfg.api_key.empty()) {
+            http_send(client_fd, "403 Forbidden", "application/json",
+                      "{\"error\":{\"message\":"
+                      "\"Server-side tools require --api-key to be set\","
+                      "\"type\":\"permission_error\"}}");
+            CLOSE_SOCKET(client_fd);
+            return;
+        }
         std::string tool_name = json_get_str(body, "name");
         std::string result;
 
@@ -1968,6 +2127,12 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
         // Build prompt from messages
         std::string prompt = build_chat_prompt(messages, cfg.system_prompt);
 
+        // The model has a single shared mutable state (KV cache, activation
+        // buffers, linear-attention states): serialize generation across
+        // concurrent requests.  Other handlers never touch the model, so
+        // static routes and queued requests stay responsive.
+        std::lock_guard<std::mutex> model_lock(g_model_mtx);
+
         long ts = static_cast<long>(time(nullptr));
         std::string model_id = json_escape(cfg.model_name);
 
@@ -2001,8 +2166,11 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
                 sse_send(client_fd, role_chunk);
             }
 
-            // Accumulate output to detect tool calls after generation
+            // Accumulate output to detect tool calls after generation.
+            // The callback returns the sse_send result: when the client
+            // disconnects mid-stream generation stops immediately.
             std::string full_output;
+            bool saw_eos = false;
             server_generate_stream(model, req_sampler, prompt, max_tokens,
                 [&](const std::string& tok) -> bool {
                     full_output += tok;
@@ -2014,9 +2182,8 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
                         "\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
                         + json_escape(tok) + "\"},"
                         "\"finish_reason\":null}]}";
-                    sse_send(client_fd, content_chunk);
-                    return true;
-                });
+                    return sse_send(client_fd, content_chunk);
+                }, &saw_eos);
 
             // Check for tool call block in accumulated output
             std::string tool_json = extract_tool_call(full_output);
@@ -2035,7 +2202,8 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
 
             // Final stop chunk
             {
-                std::string finish = tool_json.empty() ? "stop" : "tool_calls";
+                std::string finish = !tool_json.empty() ? "tool_calls"
+                                      : (saw_eos ? "stop" : "length");
                 std::string done_chunk =
                     "{\"id\":\"" + chunk_id + "\","
                     "\"object\":\"chat.completion.chunk\","
@@ -2049,13 +2217,15 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
 
         } else {
             int prompt_tokens = 0, gen_tokens = 0;
+            bool saw_eos = false;
             std::string content = server_generate(model, req_sampler, prompt,
                                                   max_tokens,
-                                                  &prompt_tokens, &gen_tokens);
+                                                  &prompt_tokens, &gen_tokens,
+                                                  &saw_eos);
 
             // Check for tool call block
             std::string tool_json = extract_tool_call(content);
-            std::string finish_reason = "stop";
+            std::string finish_reason = saw_eos ? "stop" : "length";
             std::string choice_body;
             if (!tool_json.empty()) {
                 finish_reason = "tool_calls";
@@ -2072,7 +2242,7 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
                     "{\"index\":0,"
                     "\"message\":{\"role\":\"assistant\","
                     "\"content\":\"" + json_escape(content) + "\"},"
-                    "\"finish_reason\":\"stop\"}";
+                    "\"finish_reason\":\"" + finish_reason + "\"}";
             }
 
             std::string resp =
@@ -2142,6 +2312,8 @@ static void run_server(Model& model, Sampler& sampler, const ServerConfig& cfg) 
     fprintf(stderr, "OpenAI-compatible endpoints:\n");
     fprintf(stderr, "  GET  http://localhost:%d/v1/models\n", cfg.port);
     fprintf(stderr, "  POST http://localhost:%d/v1/chat/completions\n", cfg.port);
+    fprintf(stderr, "  POST http://localhost:%d/v1/completions\n", cfg.port);
+    fprintf(stderr, "  GET  http://localhost:%d/health\n", cfg.port);
     if (!cfg.api_key.empty())
         fprintf(stderr, "API key:          enabled (set in --api-key)\n");
     fprintf(stderr, "Connect OpenWebUI via base URL: http://localhost:%d/v1\n\n",
@@ -2156,7 +2328,20 @@ static void run_server(Model& model, Sampler& sampler, const ServerConfig& cfg) 
     while (true) {
         socket_t client = accept(server_fd, nullptr, nullptr);
         if (client == SOCK_INVALID) continue;
-        handle_client(client, model, sampler, cfg);
+        // Bound concurrent handlers; extra connections get a fast 503.
+        int prev = g_active_conns.fetch_add(1);
+        if (prev >= MAX_CONCURRENT_CONNS) {
+            g_active_conns.fetch_sub(1);
+            http_send(client, "503 Service Unavailable", "application/json",
+                      "{\"error\":{\"message\":\"Server busy, too many "
+                      "concurrent connections\",\"type\":\"server_error\"}}");
+            CLOSE_SOCKET(client);
+            continue;
+        }
+        std::thread([client, &model, &sampler, cfg]() {
+            handle_client(client, model, sampler, cfg);
+            g_active_conns.fetch_sub(1);
+        }).detach();
     }
 
     CLOSE_SOCKET(server_fd);
