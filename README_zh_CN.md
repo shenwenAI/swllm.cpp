@@ -32,14 +32,15 @@
 ## 特性
 
 - **纯 C++ 实现** — 推理无需 Python 依赖
-- **多平台 GPU 加速** — CUDA (NVIDIA)、ROCm (AMD)、Intel GPU (Arc、核显)
+- **多平台 GPU 加速** — CUDA (NVIDIA)、Intel GPU（SYCL/DPC++，Arc 与核显，基于 oneAPI）；ROCm 规划中
 - **纯 CPU 模式** — 优化的 AVX2/AVX512 CPU 推理，无需 GPU
 - **单头文件设计** — 头文件库，易于集成
 - **多种模型格式** — 直接支持 HuggingFace 格式和 GGUF（所有量化类型）
 - **完整 GGUF 量化支持** — F32、F16、FP8、Q2/Q3/Q4/Q5/Q6/Q8 所有变体（K_M/K_S/K_L/IQ_XS/IQ_XM/IQ_XL）
-- **OpenAI 兼容 API** — 可直接替代 OpenAI 端点
+- **OpenAI 兼容 API** — `/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health`；每连接一线程的并发服务器
+- **内置 Web 聊天界面** — 访问 `/` 即用；中英日三语、流式输出、工具确认弹窗、思考过程折叠展示；刷新页面不丢对话与进行中的生成
+- **断线续传** — 后台生成任务（`job_id` + `GET /v1/jobs/<id>`）：断网、刷新、超时都不会中断生成，重连即可继续接收
 - **聊天模板** — 自动为流行模型应用 ChatML 风格模板
-- **流式响应** — 支持实时 token 流输出
 - **交互模式** — 对话式 REPL 测试
 
 ## 支持的模型
@@ -48,7 +49,7 @@
 
 | 模型系列 | 变体 | 架构 | 格式支持 |
 |----------|------|------|----------|
-| **Qwen3.5** | 7B, 14B, 32B | GatedDeltaNet + Attention | HF + GGUF |
+| **Qwen3.5** | 已验证 0.8B、9B（按张量形状自适应各规模） | GatedDeltaNet + 门控注意力 | GGUF（BF16 / Q4_K_M）；HF 目录暂未拆分 Q 门控 |
 | **Qwen3.5 MoE** | 35B-A3B, 122B-A10B | 混合专家 | HF + GGUF |
 | **Qwen3** | 0.6B, 1.7B, 4B, 8B, 14B, 32B | 标准 Transformer | HF + GGUF |
 | **MiniMax 2.5** | MiniMax-Text-01 | LLaMA 兼容 | HF + GGUF |
@@ -352,6 +353,8 @@ make -j$(sysctl -n hw.ncpu)
    make -j$(nproc)
    ```
 
+   > **状态说明：** ROCm 后端尚未实现，此配置会静默构建为 CPU 引擎。需要 GPU 加速请选择 CUDA 或 Intel SYCL。
+
 #### Linux + Intel GPU (Arc/核显)
 
 **前置要求：**
@@ -385,6 +388,17 @@ make -j$(sysctl -n hw.ncpu)
        -DCMAKE_C_COMPILER=icx
    make -j$(nproc)
    ```
+
+4. **用 GPU 运行**
+   ```bash
+   ./swllm -m model.gguf --gpu -p "你好"
+   ```
+
+   > **说明：**
+   > - 先用 `sycl-ls` 确认能看到 `[level_zero:gpu]` 设备
+   > - 非 root 用户需加入 `render` 组才能访问 `/dev/dri/renderD128`：`usermod -aG render <用户>`（需重新登录）
+   > - SYCL 后端将 F32/F16/BF16 投影权重放到 GPU；块量化权重（Q4_K 等）目前走 CPU 融合核
+   > - 核显（如 UHD 630）与 CPU 共享内存带宽，batch=1 解码未必快于优质 CPU 构建；收益主要在独显 Arc（自带显存）
 
 #### Linux + CPU Only
 
@@ -429,17 +443,36 @@ make -j$(nproc)
 ### 启动 HTTP 服务器
 
 ```bash
-# 启动 OpenAI 兼容的 API 服务器
-./swllm -m model.gguf --server --port 8080
+# 启动 OpenAI 兼容 API 服务器（内置 Web 聊天界面）
+./swllm -m model.gguf --server --port 8080 --api-key mysecret
 
-# 查询 API
-curl http://localhost:8080/v1/chat/completions \
+# 打开内置 Web 界面
+open http://localhost:8080/
+
+# 流式对话
+curl -N http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer mysecret" \
   -d '{
     "model": "model",
-    "messages": [{"role": "user", "content": "你好！"}]
+    "messages": [{"role": "user", "content": "你好！"}],
+    "stream": true
   }'
 ```
+
+| 路由 | 方法 | 说明 |
+|------|------|------|
+| `/`、`/app.html` | GET | 内置 Web 聊天界面（可下载独立 HTML） |
+| `/v1/chat/completions` | POST | 对话接口，流式（SSE）+ 非流式，支持工具调用 |
+| `/v1/completions` | POST | 传统文本补全接口 |
+| `/v1/models` | GET | 模型列表 |
+| `/v1/jobs/<id>` | GET | 查询后台生成任务的状态 / 输出 |
+| `/v1/upnp` | GET/POST | 路由器端口映射开关 |
+| `/health` | GET | 健康检查（无需鉴权） |
+
+**后台生成与断线续传。** 对话请求可携带可选的 `job_id`。生成在独立线程运行并写入任务缓冲区，因此刷新页面、断网或客户端超时都**不会中断生成**；用相同 `job_id` 重连或轮询 `GET /v1/jobs/<id>` 即可取回进行中或已完成的结果。Web 界面已自动使用此机制。
+
+**鉴权与工具安全。** 设置 `--api-key` 后，所有 `/v1/*` 需要 `Authorization: Bearer <key>`（`/` 与 `/health` 保持开放，Web 界面有输入框）。服务端工具（`/v1/tools/execute`：shell / 代码解释器 / 文件编辑 / 网页搜索）在主机上执行，**未设置 `--api-key` 时一律拒绝**——切勿无鉴权暴露。
 
 ---
 
@@ -448,15 +481,22 @@ curl http://localhost:8080/v1/chat/completions \
 | 选项 | 描述 | 默认值 |
 |------|------|--------|
 | `-m <path>` | 模型文件路径（GGUF 或 HF 目录） | 必需 |
-| `-p <text>` | 生成提示词 | 无 |
-| `-n <num>` | 最大生成 token 数 | -1 (无限) |
-| `-t <num>` | CPU 线程数 | 4 |
+| `-p <text>` | 生成提示词 | `Hello` |
+| `-s <text>` | 系统提示词 | `You are a helpful assistant.` |
+| `-n <num>` | 最大生成 token 数 | 256 |
+| `-c <num>` | 上下文长度上限 | 模型值，自动截断至 16384 |
+| `-t <num>` | CPU 线程数 | 自动 |
+| `--temperature/--top-k/--top-p/--repeat-penalty/--seed` | 采样控制 | 0.8 / 40 / 0.9 / 1.1 / 随机 |
+| `--gpu` / `--cpu` | 选择 GPU（按构建为 CUDA 或 SYCL）或 CPU 后端 | CPU |
 | `-i` | 交互式聊天模式 | 禁用 |
-| `-v` | 详细输出 | 禁用 |
-| `-s <text>` | 系统提示词 | 无 |
-| `--no-chat-template` | 禁用自动聊天模板 | 启用 |
-| `--server` | 启动 HTTP API 服务器 | 禁用 |
+| `--server` | 启动 HTTP API 服务器 + Web 界面 | 禁用 |
 | `--port <num>` | 服务器端口 | 8080 |
+| `--api-key <key>` | `/v1/*` 要求 Bearer 鉴权（`/v1/tools/execute` 必需） | 无 |
+| `--model-name <name>` | `/v1/models` 上报的模型名 | `swllm.cpp` |
+| `--upnp` | 通过路由器 UPnP 自动映射端口 | 禁用 |
+| `--no-chat-template` | 禁用自动 ChatML 模板 | 启用 |
+| `--no-thinking` | 隐藏模型的思考块输出 | 显示 |
+| `--info` | 仅打印模型信息后退出 | — |
 
 ---
 
@@ -589,7 +629,13 @@ swllm.cpp/
 
 ## 许可证
 
-本项目采用 [LICENSE](LICENSE) 许可证。
+本项目自 v2026-12 起采用 **[Apache License 2.0](LICENSE)**（原为 GPL-3.0，已重新授权）。
+
+- ✅ 允许商用、修改、分发、私有使用、专利授权
+- ⚠️ 条件：保留版权声明与许可证副本、标注修改
+- 📄 全文见 [LICENSE](LICENSE)；许可证徽章自动同步
+
+> 变更说明：本次 GPL-3.0 → Apache-2.0 重授权由项目版权方完成，合并历史中原 GPL 条款不再适用。
 
 ---
 

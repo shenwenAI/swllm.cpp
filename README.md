@@ -32,14 +32,15 @@ A lightweight, high-performance LLM (Large Language Model) inference engine writ
 ## Features
 
 - **Pure C++ Implementation** — No Python dependencies required for inference
-- **Multi-Platform GPU Acceleration** — CUDA (NVIDIA), ROCm (AMD), Intel GPU (Arc, iGPU)
+- **Multi-Platform GPU Acceleration** — CUDA (NVIDIA) and Intel GPU via SYCL/DPC++ (Arc & iGPU, oneAPI); ROCm planned
 - **CPU-Only Mode** — Optimized AVX2/AVX512 CPU inference without GPU
 - **Single Header Design** — Header-only library for easy integration
 - **Multiple Model Formats** — Direct HuggingFace format & GGUF support (all quantization types)
 - **Complete GGUF Quantization** — F32, F16, FP8, Q2/Q3/Q4/Q5/Q6/Q8 all variants (K_M/K_S/K_L/IQ_XS/IQ_XM/IQ_XL)
-- **OpenAI-Compatible API** — Drop-in replacement for OpenAI endpoints
+- **OpenAI-Compatible API** — `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`; concurrent thread-per-connection server
+- **Built-in Web Chat UI** — Served at `/` with i18n (en/zh/ja), streaming, tool-confirmation dialogs, collapsible thinking blocks; chat history and in-flight generations survive page refresh
+- **Resumable Streaming** — Background generation jobs (`job_id` + `GET /v1/jobs/<id>`): a disconnect or refresh never aborts generation, and reconnecting tails the running job
 - **Chat Templates** — Automatic ChatML-style templates for popular models
-- **Streaming Responses** — Real-time token streaming support
 - **Interactive Mode** — Conversational REPL for testing
 
 ## Supported Models
@@ -48,7 +49,7 @@ A lightweight, high-performance LLM (Large Language Model) inference engine writ
 
 | Model Family | Variants | Architecture | Format Support |
 |--------------|----------|--------------|----------------|
-| **Qwen3.5** | 7B, 14B, 32B | GatedDeltaNet + Attention | HF + GGUF |
+| **Qwen3.5** | 0.8B, 9B verified (family-wide via tensor-shape geometry) | GatedDeltaNet + gated Attention | GGUF (BF16 / Q4_K_M); HF dir: no Q-gate split yet |
 | **Qwen3.5 MoE** | 35B-A3B, 122B-A10B | Mixture of Experts | HF + GGUF |
 | **Qwen3** | 0.6B, 1.7B, 4B, 8B, 14B, 32B | Standard Transformer | HF + GGUF |
 | **MiniMax 2.5** | MiniMax-Text-01 | LLaMA-compatible | HF + GGUF |
@@ -125,6 +126,8 @@ cmake .. -DCMAKE_BUILD_TYPE=Release -DGPU_BACKEND=ROCm \
 make -j$(nproc)
 ```
 
+> **Status:** the ROCm backend is not implemented yet — this configuration silently builds the CPU engine. Use the CUDA or Intel SYCL build for GPU acceleration.
+
 #### Build with Intel GPU (Arc, iGPU)
 
 ```bash
@@ -141,7 +144,16 @@ cmake .. -DCMAKE_BUILD_TYPE=Release -DGPU_BACKEND=SYCL \
     -DCMAKE_CXX_COMPILER=icpx \
     -DCMAKE_C_COMPILER=icx
 make -j$(nproc)
+
+# Run on the GPU
+./swllm -m model.gguf --gpu -p "Hello"
 ```
+
+> **Notes:**
+> - Verify the device is visible first: `sycl-ls` should list a `[level_zero:gpu]` entry.
+> - On Linux, non-root users must be in the `render` group to access `/dev/dri/renderD128` (`usermod -aG render <user>`, then re-login).
+> - The SYCL path offloads F32/F16/BF16 projection weights to the GPU; block-quantized weights (Q4_K etc.) currently run on the fused CPU kernels.
+> - Integrated GPUs (e.g. UHD 630) share system-RAM bandwidth with the CPU, so batch-1 decode may not beat a good CPU build; the win is on discrete Arc GPUs with dedicated VRAM.
 
 #### Build for CPU-Only (No GPU Required)
 
@@ -185,32 +197,58 @@ make -j$(nproc)
 ### Start HTTP Server
 
 ```bash
-# Start OpenAI-compatible API server
-./swllm -m model.gguf --server --port 8080
+# Start OpenAI-compatible API server (Web chat UI included)
+./swllm -m model.gguf --server --port 8080 --api-key mysecret
 
-# Query the API
-curl http://localhost:8080/v1/chat/completions \
+# Open the built-in Web UI
+open http://localhost:8080/
+
+# Chat completion (streaming)
+curl -N http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer mysecret" \
   -d '{
     "model": "model",
-    "messages": [{"role": "user", "content": "Hello!"}]
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "stream": true
   }'
 ```
+
+| Route | Method | Description |
+|-------|--------|-------------|
+| `/` , `/app.html` | GET | Built-in Web chat UI (standalone HTML also downloadable) |
+| `/v1/chat/completions` | POST | Chat API, streaming (SSE) + non-streaming, tool calls |
+| `/v1/completions` | POST | Legacy text-completion API |
+| `/v1/models` | GET | Model listing |
+| `/v1/jobs/<id>` | GET | Status / output of a background generation job |
+| `/v1/upnp` | GET/POST | Router port-mapping toggle |
+| `/health` | GET | Liveness probe (no auth) |
+
+**Background generation & resume.** Chat requests accept an optional `job_id`. Generation runs on a detached worker writing to a job buffer, so a page refresh, network drop, or client timeout never aborts it; reconnecting with the same `job_id` (or polling `GET /v1/jobs/<id>`) retrieves the running/completed output. The Web UI uses this automatically via `localStorage`.
+
+**Authentication.** When `--api-key` is set, all `/v1/*` routes require `Authorization: Bearer <key>` (the Web UI has a key field; `/` and `/health` stay open). Server-side tools (`/v1/tools/execute`: shell / code interpreter / file editor / web search) execute on the host and are **refused unless the server runs with `--api-key`** — never expose them unauthenticated.
 
 ## Command Line Options
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-m <path>` | Model file path (GGUF or HF directory) | Required |
-| `-p <text>` | Prompt for generation | None |
-| `-n <num>` | Maximum tokens to generate | -1 (infinite) |
-| `-t <num>` | Number of CPU threads | 4 |
+| `-p <text>` | Prompt for generation | `Hello` |
+| `-s <text>` | System prompt | `You are a helpful assistant.` |
+| `-n <num>` | Maximum tokens to generate | 256 |
+| `-c <num>` | Context length cap | model's, auto-capped to 16384 |
+| `-t <num>` | CPU threads | auto |
+| `--temperature/--top-k/--top-p/--repeat-penalty/--seed` | Sampling controls | 0.8 / 40 / 0.9 / 1.1 / random |
+| `--gpu` / `--cpu` | Select GPU (CUDA or SYCL per build) or CPU backend | CPU |
 | `-i` | Interactive chat mode | Disabled |
-| `-v` | Verbose output | Disabled |
-| `-s <text>` | System prompt | None |
-| `--no-chat-template` | Disable automatic chat template | Enabled |
-| `--server` | Start HTTP API server | Disabled |
+| `--server` | OpenAI-compatible HTTP server + Web UI | Disabled |
 | `--port <num>` | Server port | 8080 |
+| `--api-key <key>` | Require `Bearer` auth on `/v1/*` (also required for `/v1/tools/execute`) | none |
+| `--model-name <name>` | Name reported by `/v1/models` | `swllm.cpp` |
+| `--upnp` | Request router port mapping (UPnP IGD) | Disabled |
+| `--no-chat-template` | Disable automatic ChatML template | Enabled |
+| `--no-thinking` | Hide think-block reasoning output | shown |
+| `--info` | Print model info and exit | — |
 
 ## Quantization Formats
 
@@ -528,7 +566,10 @@ cmake .. -DGPU_BACKEND=SYCL -DCMAKE_CXX_COMPILER=icpx
 
 ## License
 
-This project is licensed under the [Apache-2.0 License](LICENSE).
+This project is licensed under the **[Apache-2.0 License](LICENSE)** (relicensed from GPL-3.0 in December 2026).
+
+- ✅ Commercial use, modification, distribution, private use, patent grant
+- ⚠️ Conditions: keep the copyright notice & license copy, state changes
 
 ## Contributing
 
