@@ -41,6 +41,9 @@ cp build/swllm swllm                         # 仓库跟踪根目录二进制,�
 5. **partial rotary**:`rope.dimension_count < head_dim` 时只旋转前 rope_dim 维,neox 配对是 `(i, i+rope_dim/2)`;`rope_freqs` 表只有 `rope_dim/2` 项,循环到 head_dim 会越界
 6. **scratch 缓冲尺寸**:`xb2` 兼做注意力输出累加器,需要 `num_heads*head_dim`(可大于 hidden_size);曾因按 hidden_size 分配导致堆越界 + 退出时 double free
 7. HF 目录加载路径(`load_from_hf`)**尚未**支持 Qwen3.5 的 Q+gate 拆分;CUDA 路径的 `cuda_rope` 不支持 partial rotary
+8. **SIGPIPE 杀手**:`--server` 对端断开后 send() 会触发 SIGPIPE,默认直接杀死整个进程——日志里没有任何崩溃痕迹,表现就是"服务器无响应地消失"。已修(MSG_NOSIGNAL + signal(SIGPIPE,SIG_IGN));新增任何 send 路径时保持这个约定
+9. **pkill -f 反噬自己**:`pkill -f "port 18083"` 会匹配到执行该命令的 shell 自身命令行并把它杀掉(exit 143/144),后续命令全部没跑——看起来像"服务器又崩了"。杀测试服务器一律用启动时保存的 PID
+10. 生成任务与连接解耦:`POST /v1/chat/completions` 支持自定义 `job_id`,生成在独立线程写入 job buffer(断连不终止生成),`GET /v1/jobs/<id>` 取回;WebUI 用 localStorage 保存 history+pending job 实现刷新续连。9B 模型 Q4_K 权重在 SYCL 路径会回落 CPU(GEMV kernel 只支持 F32/F16/BF16)
 
 ## 调试配方
 
