@@ -65,3 +65,6 @@ htmlcov/
 # Model weights
 *.gguf
 build-*/
+
+# Nested accidental repo marker
+swllm.cpp/

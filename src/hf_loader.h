@@ -43,7 +43,11 @@ static inline std::string read_file_to_string(const std::string& path) {
 static inline bool is_directory(const std::string& path) {
     struct stat st;
     if (stat(path.c_str(), &st) != 0) return false;
+#ifdef _WIN32
+    return (st.st_mode & S_IFDIR) != 0;   // S_ISDIR is POSIX-only
+#else
     return S_ISDIR(st.st_mode);
+#endif
 }
 
 // Check if a file exists
