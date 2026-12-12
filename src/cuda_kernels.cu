@@ -9,6 +9,8 @@
 #include <cmath>
 #include <vector>
 #include <memory>
+#include <unordered_map>
+#include <mutex>
 
 #define CUDA_CHECK(err) do { \
     cudaError_t err_ = (err); \
