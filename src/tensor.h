@@ -1330,15 +1330,13 @@ struct Compute {
     // When precomputed_freqs is non-null (CPU path), it is used directly to
     // avoid recomputing the frequency table on every token.  theta is still
     // required for the CUDA path which computes freqs on the device.
+    // rope always runs on the CPU kernels: q/k are host buffers in this
+    // engine (the attention loop lives on the CPU), so a GPU round-trip per
+    // token only adds latency — and it keeps neox / partial-rotary (Qwen3.5)
+    // semantics correct in one place.
     void rope(float* q, float* k, int q_dim, int k_dim, int head_dim, int pos,
               float theta, const float* precomputed_freqs = nullptr, bool neox = false,
               int rotary_dim = 0) {
-#ifdef LLM_USE_CUDA
-        if (backend == Backend::CUDA) {
-            cuda_rope(q, k, q_dim, k_dim, head_dim, pos, theta);
-            return;
-        }
-#endif
         if (precomputed_freqs) {
             if (neox) {
                 cpu_rope_neox_apply(q, k, q_dim, k_dim, head_dim, pos,
