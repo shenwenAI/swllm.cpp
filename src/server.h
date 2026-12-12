@@ -20,6 +20,10 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <csignal>
+#include <chrono>
+#include <memory>
+#include <unordered_map>
 
 #ifdef _WIN32
 #  include <winsock2.h>
@@ -196,7 +200,8 @@ static void http_send(socket_t fd, const std::string& status,
         int n = send(fd, resp.c_str() + sent,
                      static_cast<int>(resp.size() - sent), 0);
 #else
-        ssize_t n = send(fd, resp.c_str() + sent, resp.size() - sent, 0);
+        ssize_t n = send(fd, resp.c_str() + sent, resp.size() - sent,
+                         MSG_NOSIGNAL);
 #endif
         if (n <= 0) break;
         sent += static_cast<size_t>(n);
@@ -214,7 +219,8 @@ static bool sse_send(socket_t fd, const std::string& data) {
         int n = send(fd, line.c_str() + sent,
                      static_cast<int>(line.size() - sent), 0);
 #else
-        ssize_t n = send(fd, line.c_str() + sent, line.size() - sent, 0);
+        ssize_t n = send(fd, line.c_str() + sent, line.size() - sent,
+                         MSG_NOSIGNAL);
 #endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
@@ -231,6 +237,58 @@ static bool sse_send(socket_t fd, const std::string& data) {
 static std::mutex g_model_mtx;
 static std::atomic<int> g_active_conns{0};
 static constexpr int MAX_CONCURRENT_CONNS = 32;
+
+// ---- Background generation jobs ----
+// Generation is decoupled from the HTTP connection: a detached thread runs
+// the model and appends tokens to the job; the connection merely subscribes
+// to the job buffer.  A client refresh/disconnect therefore does NOT cancel
+// generation — reconnect (or GET /v1/jobs/<id>) and the completed answer is
+// still there.  Finished jobs are garbage-collected after 30 minutes.
+struct GenJob {
+    std::mutex m;
+    bool started = false;
+    bool done = false;
+    std::string output;         // full text produced so far (token by token)
+    std::string finish;         // stop | length | tool_calls | error
+    std::string tool_json;      // detected at completion, "" if none
+    int prompt_tokens = 0;
+    int gen_tokens = 0;
+    long created = 0;
+};
+
+static std::mutex g_jobs_mtx;
+static std::unordered_map<std::string, std::shared_ptr<GenJob>> g_jobs;
+static std::atomic<long> g_job_seq{0};
+
+static std::string job_new_id() {
+    return "j" + std::to_string(static_cast<long>(time(nullptr))) + "x" +
+           std::to_string(g_job_seq.fetch_add(1));
+}
+
+// GC expired done-jobs, then fetch-or-create by id.
+static std::shared_ptr<GenJob> job_get_or_create(const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_jobs_mtx);
+    long now = static_cast<long>(time(nullptr));
+    for (auto it = g_jobs.begin(); it != g_jobs.end();) {
+        std::lock_guard<std::mutex> jl(it->second->m);
+        if (it->second->done && now - it->second->created > 1800)
+            it = g_jobs.erase(it);
+        else
+            ++it;
+    }
+    auto it = g_jobs.find(id);
+    if (it != g_jobs.end()) return it->second;
+    auto job = std::make_shared<GenJob>();
+    job->created = now;
+    g_jobs.emplace(id, job);
+    return job;
+}
+
+static std::shared_ptr<GenJob> job_find(const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_jobs_mtx);
+    auto it = g_jobs.find(id);
+    return it == g_jobs.end() ? nullptr : it->second;
+}
 
 // ---- Authorization helpers ----
 
@@ -818,6 +876,63 @@ function addMsg(role,htmlContent){
   scrollBottom();
   return bubble;
 }
+function srvBase(){return document.getElementById('srvurl').value||BASE;}
+function reqHdrs(){
+  var k=document.getElementById('apikey').value.trim();
+  var h={'Content-Type':'application/json'};
+  if(k)h['Authorization']='Bearer '+k;return h;
+}
+function saveHist(){try{localStorage.setItem('swllm_hist',JSON.stringify(history.slice(-60)));}catch(e){}}
+function setPending(job){try{if(job)localStorage.setItem('swllm_pending',JSON.stringify({job:job,at:Date.now()}));else localStorage.removeItem('swllm_pending');}catch(e){}}
+// Poll a background generation job until done; keeps the bubble updated so a
+// refresh / network drop silently reconnects to the continuing generation.
+var _pollTimers={};
+function pollJob(jobId,bubble,cb){
+  if(_pollTimers[jobId])return;
+  _pollTimers[jobId]=setInterval(async function(){
+    try{
+      var r=await fetch(srvBase()+'/v1/jobs/'+encodeURIComponent(jobId),{headers:reqHdrs()});
+      if(!r.ok){if(r.status===404){clearInterval(_pollTimers[jobId]);delete _pollTimers[jobId];setPending(null);}return;}
+      var j=await r.json();
+      if(j.output&&bubble)renderAsst(bubble,j.output);
+      scrollBottom();
+      if(j.status==='done'){
+        clearInterval(_pollTimers[jobId]);delete _pollTimers[jobId];setPending(null);
+        if(cb)cb(j);
+      }
+    }catch(e){}
+  },1000);
+}
+function restoreSession(){
+  try{
+    var s=localStorage.getItem('swllm_hist');
+    if(s){
+      var hs=JSON.parse(s);
+      if(Array.isArray(hs))hs.forEach(function(m){
+        if(m.role==='system')return;
+        history.push(m);
+        var b=addMsg(m.role,'');
+        var c=typeof m.content==='string'?m.content:JSON.stringify(m.content);
+        if(m.role==='assistant')renderAsst(b,c);else b.textContent=c;
+      });
+    }
+    var p=localStorage.getItem('swllm_pending');
+    if(p){
+      var pj=JSON.parse(p);
+      if(pj.job&&Date.now()-pj.at<3600000){
+        toast({zh:'\u68C0\u6D4B\u5230\u672A\u5B8C\u6210\u7684\u751F\u6210\uFF0C\u6B63\u5728\u540E\u53F0\u7EE7\u7EED\u2026',en:'Unfinished generation found, reconnecting\u2026',ja:'\u672A\u5B8C\u4E86\u306E\u751F\u6210\u306B\u518D\u63A5\u7D9A\u4E2D\u2026'}[curLang]||'Reconnecting\u2026');
+        var last=history[history.length-1];
+        var b=addMsg('assistant','');
+        if(!last||last.role!=='assistant')history.push({role:'assistant',content:''});
+        pollJob(pj.job,b,function(j){
+          var l=history[history.length-1];
+          if(l&&l.role==='assistant')l.content=j.output;
+          saveHist();
+        });
+      }
+    }
+  }catch(e){}
+}
 function addThinking(){
   var d=document.createElement('div');d.className='msg assistant';
   var av=document.createElement('div');av.className='avatar';av.textContent='\uD83E\uDD16';
@@ -1003,23 +1118,29 @@ async function send(){
   if(sys)apiMsgs.push({role:'system',content:sys});
   apiMsgs=apiMsgs.concat(history);
 
-  var payload={model:'swllm.cpp',messages:apiMsgs,
+  var job='j'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+  var payload={model:'swllm.cpp',messages:apiMsgs,job_id:job,
     max_tokens:parseInt(document.getElementById('maxt').value)||512,
     temperature:parseFloat(document.getElementById('temp').value)||0.8,
     top_p:parseFloat(document.getElementById('topp').value)||0.9,
     stream:true};
   if(document.getElementById('agent').checked)payload.tools=getTools();
+  saveHist();
 
-  var key=document.getElementById('apikey').value.trim();
-  var hdrs={'Content-Type':'application/json'};
-  if(key)hdrs['Authorization']='Bearer '+key;
+  var hdrs=reqHdrs();
 
   var bubble;
   try{
-    var r=await fetch((document.getElementById('srvurl').value||BASE)+'/v1/chat/completions',
+    setPending(job);   // survives refresh: the server keeps generating anyway
+    var r=await fetch(srvBase()+'/v1/chat/completions',
       {method:'POST',headers:hdrs,body:JSON.stringify(payload)});
     th.remove();
-    if(!r.ok){toast('HTTP '+r.status+': '+(await r.text()));busy=false;document.getElementById('sendbtn').disabled=false;document.getElementById('inp').disabled=false;return;}
+    if(!r.ok){
+      var tip=r.status===401
+        ?({zh:'需要 API Key：请在左侧设置填入 --api-key 的值',en:'HTTP 401: enter the API key (server was started with --api-key)',ja:'APIキーが必要です（--api-key）'}[curLang])
+        :('HTTP '+r.status+': '+(await r.text()));
+      toast(tip);setPending(null);busy=false;document.getElementById('sendbtn').disabled=false;document.getElementById('inp').disabled=false;return;
+    }
 
     var aiText='';var toolCalls=[];
     bubble=addMsg('assistant','');
@@ -1045,14 +1166,23 @@ async function send(){
     }
     history[history.length-1].content=aiText;
     if(toolCalls.length>0)renderToolCalls(toolCalls,bubble);
+    setPending(null);saveHist();
   }catch(e){
     if(th.parentNode)th.remove();
-    // Remove orphaned empty assistant bubble and history entry if stream never completed
-    if(bubble&&bubble.parentNode){
-      var msgDiv=bubble.parentNode;
-      if(msgDiv.parentNode)msgDiv.parentNode.removeChild(msgDiv);
+    if(bubble){
+      // Connection dropped mid-stream: generation continues server-side;
+      // keep the bubble and silently tail the job until it finishes.
+      toast({zh:'连接中断,后台继续生成并自动重连…',en:'Connection lost — generation continues in the background, reconnecting…',ja:'接続が切れました。バックグラウンドで生成を継続し再接続します…'}[curLang]||'Reconnecting…');
+      pollJob(job,bubble,function(j){
+        var l=history[history.length-1];
+        if(l&&l.role==='assistant')l.content=j.output;
+        saveHist();
+        busy=false;document.getElementById('sendbtn').disabled=false;document.getElementById('inp').disabled=false;
+      });
+      return;   // busy stays true until pollJob completes
     }
     if(history.length>0&&history[history.length-1].role==='assistant'&&history[history.length-1].content==='')history.pop();
+    setPending(null);
     toast('Error: '+e.message);
   }
   busy=false;document.getElementById('sendbtn').disabled=false;document.getElementById('inp').disabled=false;
@@ -1081,6 +1211,8 @@ async function toggleUpnp(enabled){
 })();
 // Apply language settings on page load
 applyLang();
+// Restore chat history + re-attach to any background generation job
+restoreSession();
 </script>
 </body>
 </html>
@@ -1723,10 +1855,12 @@ static void server_generate_stream(
     Model& model, Sampler& sampler,
     const std::string& prompt, int max_tokens,
     std::function<bool(const std::string&)> callback,
-    bool* out_eos = nullptr)
+    bool* out_eos = nullptr,
+    int* out_prompt_tokens = nullptr, int* out_gen_tokens = nullptr)
 {
     model.kv_cache.clear();
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
+    if (out_prompt_tokens) *out_prompt_tokens = static_cast<int>(tokens.size());
     for (int i = 0; i < static_cast<int>(tokens.size()); i++)
         model.forward(tokens[i], i);
 
@@ -1750,6 +1884,7 @@ static void server_generate_stream(
         pos++;
     }
     if (out_eos) *out_eos = saw_eos;
+    if (out_gen_tokens) *out_gen_tokens = static_cast<int>(recent.size());
 }
 
 // Handle a single client connection.
@@ -1888,6 +2023,44 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
         return;
     }
 
+    // ---- GET /v1/jobs/<id> – background generation job state ----
+    // Lets a refreshed/reconnected client fetch the in-flight or finished
+    // output of a generation that continued without it.
+    if (method == "GET" && path.size() > 9 && path.substr(0, 9) == "/v1/jobs/") {
+        std::string jid = path.substr(9);
+        auto job = job_find(jid);
+        if (!job) {
+            http_send(client_fd, "404 Not Found", "application/json",
+                      "{\"error\":{\"message\":\"unknown job id\","
+                      "\"type\":\"invalid_request_error\"}}");
+            CLOSE_SOCKET(client_fd);
+            return;
+        }
+        std::string out, finish, tj;
+        bool done, started;
+        int pt = 0, gt = 0;
+        {
+            std::lock_guard<std::mutex> jl(job->m);
+            out = job->output; finish = job->finish; tj = job->tool_json;
+            done = job->done; started = job->started;
+            pt = job->prompt_tokens; gt = job->gen_tokens;
+        }
+        std::string status = done ? "done" : (started ? "running" : "queued");
+        std::string resp = "{\"id\":\"" + json_escape(jid) + "\","
+            "\"status\":\"" + status + "\","
+            "\"output\":\"" + json_escape(out) + "\","
+            "\"finish_reason\":\"" + finish + "\"";
+        if (!tj.empty())
+            resp += ",\"tool_calls\":" +
+                    build_tool_calls_json(tj, static_cast<long>(time(nullptr)));
+        resp += ",\"usage\":{\"prompt_tokens\":" + std::to_string(pt) +
+            ",\"completion_tokens\":" + std::to_string(gt) +
+            ",\"total_tokens\":" + std::to_string(pt + gt) + "}}";
+        http_send(client_fd, "200 OK", "application/json", resp);
+        CLOSE_SOCKET(client_fd);
+        return;
+    }
+
     // ---- POST /v1/completions – legacy text completion API ----
     if (method == "POST" && path == "/v1/completions") {
         std::string prompt = json_get_str(body, "prompt");
@@ -1927,7 +2100,7 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
             send(client_fd, stream_hdr.c_str(),
                  static_cast<int>(stream_hdr.size()), 0);
 #else
-            send(client_fd, stream_hdr.c_str(), stream_hdr.size(), 0);
+            send(client_fd, stream_hdr.c_str(), stream_hdr.size(), MSG_NOSIGNAL);
 #endif
             bool saw_eos = false;
             server_generate_stream(model, req_sampler, prompt, max_tokens,
@@ -2127,17 +2300,51 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
         // Build prompt from messages
         std::string prompt = build_chat_prompt(messages, cfg.system_prompt);
 
-        // The model has a single shared mutable state (KV cache, activation
-        // buffers, linear-attention states): serialize generation across
-        // concurrent requests.  Other handlers never touch the model, so
-        // static routes and queued requests stay responsive.
-        std::lock_guard<std::mutex> model_lock(g_model_mtx);
-
         long ts = static_cast<long>(time(nullptr));
         std::string model_id = json_escape(cfg.model_name);
 
+        // ---- Launch / adopt a background generation job ----
+        // Generation runs in a detached thread writing into the job buffer,
+        // independent of this connection: a refresh or network drop no longer
+        // kills the answer.  The client can always recover the result via
+        // GET /v1/jobs/<id>; this connection just tails the buffer live.
+        std::string job_id = json_get_str(body, "job_id");
+        if (job_id.empty() || job_id.size() > 64) job_id = job_new_id();
+        auto job = job_get_or_create(job_id);
+
+        bool launch = false;
+        {
+            std::lock_guard<std::mutex> jl(job->m);
+            if (!job->started) { job->started = true; launch = true; }
+        }
+        if (launch) {
+            Model* mp = &model;                 // objects outlive the server loop
+            Sampler rs = req_sampler;
+            std::string pr = prompt;
+            int mt = max_tokens;
+            std::thread([mp, rs, pr, mt, job]() mutable {
+                std::lock_guard<std::mutex> ml(g_model_mtx);
+                bool eos = false;
+                int pt = 0, gt = 0;
+                server_generate_stream(*mp, rs, pr, mt,
+                    [job](const std::string& tok) -> bool {
+                        std::lock_guard<std::mutex> jl(job->m);
+                        job->output += tok;
+                        return true;   // never aborts: the job owns the result
+                    },
+                    &eos, &pt, &gt);
+                std::lock_guard<std::mutex> jl(job->m);
+                job->prompt_tokens = pt;
+                job->gen_tokens = gt;
+                job->tool_json = extract_tool_call(job->output);
+                if (!job->tool_json.empty()) job->finish = "tool_calls";
+                else job->finish = eos ? "stop" : "length";
+                job->done = true;
+            }).detach();
+        }
+
         if (stream) {
-            // Send chunked SSE response
+            // Subscribe this connection to the job stream
             std::string stream_hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
@@ -2150,86 +2357,105 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
             send(client_fd, stream_hdr.c_str(),
                  static_cast<int>(stream_hdr.size()), 0);
 #else
-            send(client_fd, stream_hdr.c_str(), stream_hdr.size(), 0);
+            send(client_fd, stream_hdr.c_str(), stream_hdr.size(), MSG_NOSIGNAL);
 #endif
             std::string chunk_id = "chatcmpl-" + std::to_string(ts);
 
-            // Role delta first
+            // Role delta first (carries job_id so a reconnecting client can
+            // adopt this exact job)
             {
                 std::string role_chunk =
                     "{\"id\":\"" + chunk_id + "\","
+                    "\"job_id\":\"" + json_escape(job_id) + "\","
                     "\"object\":\"chat.completion.chunk\","
                     "\"created\":" + std::to_string(ts) + ","
                     "\"model\":\"" + model_id + "\","
                     "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},"
                     "\"finish_reason\":null}]}";
-                sse_send(client_fd, role_chunk);
+                if (!sse_send(client_fd, role_chunk)) {
+                    CLOSE_SOCKET(client_fd);   // generation continues anyway
+                    return;
+                }
             }
 
-            // Accumulate output to detect tool calls after generation.
-            // The callback returns the sse_send result: when the client
-            // disconnects mid-stream generation stops immediately.
-            std::string full_output;
-            bool saw_eos = false;
-            server_generate_stream(model, req_sampler, prompt, max_tokens,
-                [&](const std::string& tok) -> bool {
-                    full_output += tok;
+            size_t sent_len = 0;
+            bool alive = true;
+            while (true) {
+                std::string newpart, finish, tj;
+                bool done;
+                {
+                    std::lock_guard<std::mutex> jl(job->m);
+                    if (job->output.size() > sent_len) {
+                        newpart = job->output.substr(sent_len);
+                        sent_len = job->output.size();
+                    }
+                    done = job->done;
+                    finish = job->finish;
+                    tj = job->tool_json;
+                }
+                if (!newpart.empty() && alive) {
                     std::string content_chunk =
                         "{\"id\":\"" + chunk_id + "\","
                         "\"object\":\"chat.completion.chunk\","
                         "\"created\":" + std::to_string(ts) + ","
                         "\"model\":\"" + model_id + "\","
                         "\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
-                        + json_escape(tok) + "\"},"
+                        + json_escape(newpart) + "\"},"
                         "\"finish_reason\":null}]}";
-                    return sse_send(client_fd, content_chunk);
-                }, &saw_eos);
-
-            // Check for tool call block in accumulated output
-            std::string tool_json = extract_tool_call(full_output);
-            if (!tool_json.empty()) {
-                std::string tc_array = build_tool_calls_json(tool_json, ts);
-                std::string tc_chunk =
-                    "{\"id\":\"" + chunk_id + "\","
-                    "\"object\":\"chat.completion.chunk\","
-                    "\"created\":" + std::to_string(ts) + ","
-                    "\"model\":\"" + model_id + "\","
-                    "\"choices\":[{\"index\":0,"
-                    "\"delta\":{\"tool_calls\":" + tc_array + "},"
-                    "\"finish_reason\":\"tool_calls\"}]}";
-                sse_send(client_fd, tc_chunk);
+                    alive = sse_send(client_fd, content_chunk);
+                }
+                if (!alive) break;    // client gone; job keeps generating
+                if (done) {
+                    if (!tj.empty()) {
+                        std::string tc_array = build_tool_calls_json(tj, ts);
+                        std::string tc_chunk =
+                            "{\"id\":\"" + chunk_id + "\","
+                            "\"object\":\"chat.completion.chunk\","
+                            "\"created\":" + std::to_string(ts) + ","
+                            "\"model\":\"" + model_id + "\","
+                            "\"choices\":[{\"index\":0,"
+                            "\"delta\":{\"tool_calls\":" + tc_array + "},"
+                            "\"finish_reason\":\"tool_calls\"}]}";
+                        sse_send(client_fd, tc_chunk);
+                    }
+                    std::string fin = finish.empty() ? "stop" : finish;
+                    std::string done_chunk =
+                        "{\"id\":\"" + chunk_id + "\","
+                        "\"object\":\"chat.completion.chunk\","
+                        "\"created\":" + std::to_string(ts) + ","
+                        "\"model\":\"" + model_id + "\","
+                        "\"choices\":[{\"index\":0,\"delta\":{},"
+                        "\"finish_reason\":\"" + fin + "\"}]}";
+                    sse_send(client_fd, done_chunk);
+                    sse_send(client_fd, "[DONE]");
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
             }
-
-            // Final stop chunk
-            {
-                std::string finish = !tool_json.empty() ? "tool_calls"
-                                      : (saw_eos ? "stop" : "length");
-                std::string done_chunk =
-                    "{\"id\":\"" + chunk_id + "\","
-                    "\"object\":\"chat.completion.chunk\","
-                    "\"created\":" + std::to_string(ts) + ","
-                    "\"model\":\"" + model_id + "\","
-                    "\"choices\":[{\"index\":0,\"delta\":{},"
-                    "\"finish_reason\":\"" + finish + "\"}]}";
-                sse_send(client_fd, done_chunk);
-            }
-            sse_send(client_fd, "[DONE]");
-
         } else {
-            int prompt_tokens = 0, gen_tokens = 0;
-            bool saw_eos = false;
-            std::string content = server_generate(model, req_sampler, prompt,
-                                                  max_tokens,
-                                                  &prompt_tokens, &gen_tokens,
-                                                  &saw_eos);
-
-            // Check for tool call block
-            std::string tool_json = extract_tool_call(content);
-            std::string finish_reason = saw_eos ? "stop" : "length";
+            // Non-stream: wait for the job to finish, then respond.  If the
+            // client died the response is simply lost — the finished job is
+            // still retrievable via GET /v1/jobs/<id>.
+            while (true) {
+                {
+                    std::lock_guard<std::mutex> jl(job->m);
+                    if (job->done) break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+            std::string content, finish, tj;
+            int pt = 0, gt = 0;
+            {
+                std::lock_guard<std::mutex> jl(job->m);
+                content = job->output;
+                finish = job->finish;
+                tj = job->tool_json;
+                pt = job->prompt_tokens;
+                gt = job->gen_tokens;
+            }
             std::string choice_body;
-            if (!tool_json.empty()) {
-                finish_reason = "tool_calls";
-                std::string tc_array = build_tool_calls_json(tool_json, ts);
+            if (!tj.empty()) {
+                std::string tc_array = build_tool_calls_json(tj, ts);
                 choice_body =
                     "{\"index\":0,"
                     "\"message\":{\"role\":\"assistant\","
@@ -2242,19 +2468,19 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
                     "{\"index\":0,"
                     "\"message\":{\"role\":\"assistant\","
                     "\"content\":\"" + json_escape(content) + "\"},"
-                    "\"finish_reason\":\"" + finish_reason + "\"}";
+                    "\"finish_reason\":\"" + finish + "\"}";
             }
 
             std::string resp =
                 "{\"id\":\"chatcmpl-" + std::to_string(ts) + "\","
+                "\"job_id\":\"" + json_escape(job_id) + "\","
                 "\"object\":\"chat.completion\","
                 "\"created\":" + std::to_string(ts) + ","
                 "\"model\":\"" + model_id + "\","
                 "\"choices\":[" + choice_body + "],"
-                "\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                ",\"completion_tokens\":" + std::to_string(gen_tokens) +
-                ",\"total_tokens\":" + std::to_string(prompt_tokens + gen_tokens) +
-                "}}";
+                "\"usage\":{\"prompt_tokens\":" + std::to_string(pt) +
+                ",\"completion_tokens\":" + std::to_string(gt) +
+                ",\"total_tokens\":" + std::to_string(pt + gt) + "}}";
             http_send(client_fd, "200 OK", "application/json", resp);
         }
         CLOSE_SOCKET(client_fd);
@@ -2269,7 +2495,12 @@ static void handle_client(socket_t client_fd, Model& model, Sampler& sampler,
 
 // Run the server loop. Blocks until killed.
 static void run_server(Model& model, Sampler& sampler, const ServerConfig& cfg) {
-#ifdef _WIN32
+#ifndef _WIN32
+    // A client dropping mid-response makes send() raise SIGPIPE, whose default
+    // action KILLS THE WHOLE SERVER.  Ignore it; sends return EPIPE instead
+    // (hot paths additionally pass MSG_NOSIGNAL).
+    signal(SIGPIPE, SIG_IGN);
+#else
     WSADATA wsa;
     WSAStartup(MAKEWORD(2,2), &wsa);
 #endif
