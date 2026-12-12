@@ -291,13 +291,22 @@ public:
             return false;
 #endif
         };
-        if (!ok_t(weights.output.type)) return false;
-        for (auto& lw : weights.layers) {
-            for (const QuantWeight* w : {&lw.wq, &lw.wq_gate, &lw.wk, &lw.wv,
-                                         &lw.wo, &lw.w_gate, &lw.w_up, &lw.w_down,
-                                         &lw.w_qkv, &lw.w_attn_gate, &lw.w_ssm_beta,
-                                         &lw.w_ssm_alpha, &lw.w_ssm_out}) {
-                if (w->valid() && !ok_t(w->type)) return false;
+        if (!ok_t(weights.output.type)) {
+            fprintf(stderr, "  [sydiag] output.type=%d rejected\n",(int)weights.output.type);
+            return false;
+        }
+        for (size_t li=0; li<weights.layers.size(); li++) {
+            LayerWeights& lw = weights.layers[li];
+            const char* names[]={"wq","wq_gate","wk","wv","wo","w_gate","w_up","w_down",
+                                 "w_qkv","w_attn_gate","w_ssm_beta","w_ssm_alpha","w_ssm_out"};
+            const QuantWeight* ws[]={&lw.wq,&lw.wq_gate,&lw.wk,&lw.wv,&lw.wo,&lw.w_gate,
+                                     &lw.w_up,&lw.w_down,&lw.w_qkv,&lw.w_attn_gate,
+                                     &lw.w_ssm_beta,&lw.w_ssm_alpha,&lw.w_ssm_out};
+            for (int k=0;k<13;k++) {
+                if (ws[k]->valid() && !ok_t(ws[k]->type)) {
+                    fprintf(stderr, "  [sydiag] L%zu %s type=%d rejected\n",li,names[k],(int)ws[k]->type);
+                    return false;
+                }
             }
         }
         const size_t nqb = static_cast<size_t>(nh) * hd;          // query rows
