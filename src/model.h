@@ -1432,6 +1432,45 @@ private:
                     wo = load_hf_tensor(gguf_prefix + "attn_output.weight", gguf_to_hf);
                     if (wo) weights.layers[l].wo = {wo, GGML_TYPE_F32};
                 }
+
+                // Qwen3.5 fuses query+gate into q_proj with rows interleaved
+                // per head ([q_head_dim rows][gate_head_dim rows]). Split like
+                // the GGUF path; forward then applies sigmoid(gate) on the
+                // attention output.
+                if (weights.layers[l].wq.valid() && wq) {
+                    auto qit = gguf_to_hf.find(gguf_prefix + "attn_q.weight");
+                    if (qit != gguf_to_hf.end()) {
+                        auto tit = safetensors.tensors.find(qit->second.first);
+                        if (tit != safetensors.tensors.end() &&
+                            !tit->second.shape.empty()) {
+                            int64_t rows = static_cast<int64_t>(tit->second.shape[0]);
+                            int64_t want = static_cast<int64_t>(config.num_heads) *
+                                           config.head_dim;
+                            int dim = config.hidden_size;
+                            int hd = config.head_dim;
+                            if (rows == 2 * want && dim > 0 && hd > 0) {
+                                weight_storage.emplace_back(
+                                    static_cast<size_t>(want) * dim);
+                                float* qdst = weight_storage.back().data();
+                                weight_storage.emplace_back(
+                                    static_cast<size_t>(want) * dim);
+                                float* gdst = weight_storage.back().data();
+                                for (int h = 0; h < config.num_heads; h++) {
+                                    const float* hs = wq + static_cast<size_t>(h) *
+                                                  2 * hd * dim;
+                                    memcpy(qdst + static_cast<size_t>(h) * hd * dim,
+                                           hs,
+                                           static_cast<size_t>(hd) * dim * sizeof(float));
+                                    memcpy(gdst + static_cast<size_t>(h) * hd * dim,
+                                           hs + static_cast<size_t>(hd) * dim,
+                                           static_cast<size_t>(hd) * dim * sizeof(float));
+                                }
+                                weights.layers[l].wq = {qdst, GGML_TYPE_F32};
+                                weights.layers[l].wq_gate = {gdst, GGML_TYPE_F32};
+                            }
+                        }
+                    }
+                }
             } else {
                 // GatedDeltaNet linear attention layer
                 float* wqkv = load_hf_tensor(gguf_prefix + "attn_qkv.weight",
@@ -1463,6 +1502,8 @@ private:
                 float* wdt = load_hf_tensor(gguf_prefix + "ssm_dt.weight",
                                               gguf_to_hf, true);
                 if (wdt) weights.layers[l].w_ssm_dt = {wdt, GGML_TYPE_F32};
+                weights.layers[l].ssm_dt_bias = load_hf_tensor(
+                    gguf_prefix + "ssm_dt.bias", gguf_to_hf, true);
 
                 float* wout = load_hf_tensor(gguf_prefix + "ssm_out.weight",
                                               gguf_to_hf, true);

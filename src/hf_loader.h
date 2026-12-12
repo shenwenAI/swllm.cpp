@@ -412,6 +412,15 @@ private:
 
 // Map HuggingFace PyTorch weight names to GGUF-style tensor names
 static inline std::string hf_to_gguf_tensor_name(const std::string& hf_name) {
+    // Multimodal wrappers (e.g. Qwen3.5) nest the LLM under
+    // "model.language_model." — normalize to "model." so all mappings below
+    // apply unchanged. visual.* / mtp.* stay unmapped and are ignored.
+    {
+        static const std::string lm = "model.language_model.";
+        if (hf_name.rfind(lm, 0) == 0)
+            return hf_to_gguf_tensor_name("model." + hf_name.substr(lm.size()));
+    }
+
     // ---- Standard LLaMA-style prefix (model.embed_tokens / lm_head) ----
     if (hf_name == "model.embed_tokens.weight") return "token_embd.weight";
     if (hf_name == "model.norm.weight") return "output_norm.weight";
@@ -502,8 +511,10 @@ static inline std::string hf_to_gguf_tensor_name(const std::string& hf_name) {
         if (rest == "linear_attn.in_proj_b.weight")    return prefix + "ssm_beta.weight";
         if (rest == "linear_attn.in_proj_a.weight")    return prefix + "ssm_alpha.weight";
         if (rest == "linear_attn.a_param")             return prefix + "ssm_a";
+        if (rest == "linear_attn.A_log")               return prefix + "ssm_a";
         if (rest == "linear_attn.conv1d.weight")       return prefix + "ssm_conv1d.weight";
         if (rest == "linear_attn.dt_proj.weight")      return prefix + "ssm_dt.weight";
+        if (rest == "linear_attn.dt_bias")             return prefix + "ssm_dt.bias";
         if (rest == "linear_attn.out_proj.weight")     return prefix + "ssm_out.weight";
         if (rest == "linear_attn.norm.weight")         return prefix + "ssm_norm.weight";
 
