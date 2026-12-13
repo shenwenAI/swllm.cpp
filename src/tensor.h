@@ -227,6 +227,51 @@ static inline void get_scale_min_k4(int j, const uint8_t* scales,
     }
 }
 
+// ---- CPU vectorization helpers -------------------------------------------
+// AVX2 (8-wide) is the floor: it is what the ggml-cpu vec_dot kernels target on
+// x86 without AVX-512, and on Skylake-X GCC prefers 256-bit anyway because
+// 512-bit ops drop the core clock. Non-x86 and pre-AVX2 builds keep the scalar
+// paths, which are unchanged.
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define SWLLM_AVX2 1
+#endif
+
+#ifdef SWLLM_AVX2
+// 8 -> 1 lane. extractf128 + two shuffle-adds beats two hadd_ps here (hadd has
+// a 3-uop implementation on Intel; these are single-uop shuffles).
+static inline float sw_hsum256(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+// Sum of x over every aligned 32-element group, shared by all output rows.
+// The K-quant formats carry a per-32-element minimum, so the dequantized dot
+// factors into (scale * dot(q,x)) - (min * sum(x)); the second term is
+// row-independent and this hoists it out of the O(N*K) loop entirely.
+static inline void sw_xsum32(const float* x, float* dst, int ngroups) {
+    for (int g = 0; g < ngroups; g++) {
+        const float* xs = x + static_cast<size_t>(g) * 32;
+#ifdef SWLLM_AVX2
+        __m256 a0 = _mm256_loadu_ps(xs);
+        __m256 a1 = _mm256_loadu_ps(xs + 8);
+        __m256 a2 = _mm256_loadu_ps(xs + 16);
+        __m256 a3 = _mm256_loadu_ps(xs + 24);
+        dst[g] = sw_hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                          _mm256_add_ps(a2, a3)));
+#else
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int l = 0; l < 32; l += 4) {
+            s0 += xs[l]; s1 += xs[l + 1]; s2 += xs[l + 2]; s3 += xs[l + 3];
+        }
+        dst[g] = (s0 + s1) + (s2 + s3);
+#endif
+    }
+}
+
 // ---- K-quant dequantization (block size = 256 elements) ----
 
 // Q2_K: 2-bit quants, block = scales(16)+qs(64)+d_f16(2)+dmin_f16(2) = 84 bytes
@@ -781,6 +826,11 @@ inline void cpu_matmul_transposed_q6_k(float* out, const float* x,
     const int QK = 256;
     const int blocks_per_row = K / QK;
     const uint8_t* wptr = static_cast<const uint8_t*>(w);
+    // Q6_K stores a 6-bit magnitude biased by 32 and scaled per 16 elements:
+    //   value = d * sc * (raw - 32)
+    // The -32 is folded into the lane unpack below, so each 16-element sub-block
+    // contributes d * sc * sum((raw-32) * x) with no separate row-independent term
+    // (contrast Q4_K/Q5_K, whose minimum is a distinct per-32-element field).
     #ifdef LLM_USE_OPENMP
     #pragma omp parallel for
     #endif
@@ -788,35 +838,78 @@ inline void cpu_matmul_transposed_q6_k(float* out, const float* x,
         float sum = 0.0f;
         const uint8_t* row = wptr + static_cast<size_t>(i) * blocks_per_row * block_bytes;
         for (int b = 0; b < blocks_per_row; b++) {
-            const uint8_t* blk = row + b * block_bytes;
+            const uint8_t* blk = row + static_cast<size_t>(b) * block_bytes;
             const uint8_t* ql  = blk;
             const uint8_t* qh  = blk + 128;
             const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
             uint16_t d_h;
             memcpy(&d_h, blk + 208, 2);
-            float d = fp16_to_fp32(d_h);
-            const float* xb = x + b * QK;
+            const float d = fp16_to_fp32(d_h);
+            const float* xb = x + static_cast<size_t>(b) * QK;
             for (int n_ = 0; n_ < QK; n_ += 128) {
                 const uint8_t* ql_ = ql + (n_ >> 1);
                 const uint8_t* qh_ = qh + (n_ >> 2);
                 const int8_t*  sc_ = sc + (n_ >> 4);
                 const float*   xn  = xb + n_;
-                for (int l = 0; l < 32; l++) {
-                    int is = l >> 4;
-                    int8_t q1 = static_cast<int8_t>((ql_[l]      & 0xF) | (((qh_[l] >> 0) & 3) << 4)) - 32;
-                    int8_t q2 = static_cast<int8_t>((ql_[l + 32] & 0xF) | (((qh_[l] >> 2) & 3) << 4)) - 32;
-                    int8_t q3 = static_cast<int8_t>((ql_[l]      >>  4) | (((qh_[l] >> 4) & 3) << 4)) - 32;
-                    int8_t q4 = static_cast<int8_t>((ql_[l + 32] >>  4) | (((qh_[l] >> 6) & 3) << 4)) - 32;
-                    sum += d * sc_[is + 0] * q1 * xn[l +  0];
-                    sum += d * sc_[is + 2] * q2 * xn[l + 32];
-                    sum += d * sc_[is + 4] * q3 * xn[l + 64];
-                    sum += d * sc_[is + 6] * q4 * xn[l + 96];
+                // Four interleaved streams cover the 128 elements; stream s and
+                // half is address sub-block k = 2*s + is (16 elements each), which
+                // is exactly the granularity sc_ and xg are indexed at.
+                for (int s = 0; s < 4; s++) {
+                    const uint8_t* qlp = ql_ + ((s & 1) ? 32 : 0);
+                    const int hshift = 2 * s;
+                    const bool high = (s >= 2);
+                    for (int is = 0; is < 2; is++) {
+                        const int l0 = is * 16;
+                        const int xo = s * 32 + l0;
+                        float dot;
+#ifdef SWLLM_AVX2
+                        const __m256i m0F = _mm256_set1_epi32(0x0F);
+                        const __m256i m3  = _mm256_set1_epi32(3);
+                        const __m256i b32 = _mm256_set1_epi32(32);
+                        const __m256i sh  = _mm256_set1_epi32(hshift);
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        for (int c = 0; c < 2; c++) {
+                            const int l = l0 + c * 8;
+                            __m256i qbv = _mm256_cvtepu8_epi32(
+                                _mm_loadl_epi64((const __m128i*)(qlp + l)));
+                            __m256i qhv = _mm256_cvtepu8_epi32(
+                                _mm_loadl_epi64((const __m128i*)(qh_ + l)));
+                            __m256i low4 = high ? _mm256_srli_epi32(qbv, 4)
+                                                : _mm256_and_si256(qbv, m0F);
+                            __m256i hi2 = _mm256_and_si256(
+                                _mm256_srlv_epi32(qhv, sh), m3);
+                            __m256i q6 = _mm256_sub_epi32(
+                                _mm256_or_si256(low4, _mm256_slli_epi32(hi2, 4)), b32);
+                            __m256 prod = _mm256_mul_ps(_mm256_cvtepi32_ps(q6),
+                                                        _mm256_loadu_ps(xn + xo + c * 8));
+                            if (c == 0) a0 = prod; else a1 = prod;
+                        }
+                        dot = sw_hsum256(_mm256_add_ps(a0, a1));
+#else
+                        float t0=0,t1=0,t2=0,t3=0;
+                        for (int l = l0; l < l0 + 16; l += 4) {
+                            const int xi = xo + (l - l0);
+                            #define SW_Q6(L)                                                        \
+                                ((static_cast<int>(high ? (qlp[L] >> 4) : (qlp[L] & 0xF))           \
+                                  | ((static_cast<int>(qh_[L]) >> hshift) & 3) << 4) - 32)
+                            t0 += SW_Q6(l+0) * xn[xi+0];
+                            t1 += SW_Q6(l+1) * xn[xi+1];
+                            t2 += SW_Q6(l+2) * xn[xi+2];
+                            t3 += SW_Q6(l+3) * xn[xi+3];
+                            #undef SW_Q6
+                        }
+                        dot = (t0 + t1) + (t2 + t3);
+#endif
+                        const int k = 2 * s + is;
+                        sum += d * sc_[k] * dot;
+                    }
                 }
             }
         }
         out[i] = sum;
     }
 }
+
 
 // Fused Q4_K dequantize + transposed matmul: out[N] = x[K] · W[N×K]
 // W is in Q4_K format: 256-element blocks, each block = d_f16(2)+dmin_f16(2)+scales(12)+qs(128) = 144 bytes.
@@ -829,6 +922,10 @@ inline void cpu_matmul_transposed_q4_k(float* out, const float* x,
     const int QK = 256;
     const int blocks_per_row = K / QK;
     const uint8_t* wptr = static_cast<const uint8_t*>(w);
+    // Per-32-element sums of x, computed once for all N rows (see sw_xsum32).
+    const int ngroups = K / 32;
+    std::vector<float> xsum(static_cast<size_t>(ngroups) > 0 ? ngroups : 1);
+    if (ngroups > 0) sw_xsum32(x, xsum.data(), ngroups);
     #ifdef LLM_USE_OPENMP
     #pragma omp parallel for
     #endif
@@ -836,33 +933,77 @@ inline void cpu_matmul_transposed_q4_k(float* out, const float* x,
         float sum = 0.0f;
         const uint8_t* row = wptr + static_cast<size_t>(i) * blocks_per_row * block_bytes;
         for (int b = 0; b < blocks_per_row; b++) {
-            const uint8_t* blk = row + b * block_bytes;
+            const uint8_t* blk = row + static_cast<size_t>(b) * block_bytes;
             uint16_t d_h, dmin_h;
             memcpy(&d_h,    blk,     2);
             memcpy(&dmin_h, blk + 2, 2);
-            float d    = fp16_to_fp32(d_h);
-            float dmin = fp16_to_fp32(dmin_h);
+            const float d    = fp16_to_fp32(d_h);
+            const float dmin = fp16_to_fp32(dmin_h);
             const uint8_t* scales = blk + 4;
             const uint8_t* qs     = blk + 16;
-            const float* xb = x + b * QK;
+            const float* xb = x + static_cast<size_t>(b) * QK;
+            const float* xg = xsum.data() + static_cast<size_t>(b) * 8;
             int is = 0;
             for (int j = 0; j < QK; j += 64) {
-                uint8_t sc, m;
-                get_scale_min_k4(is++, scales, sc, m);
-                float d1 = d * sc, m1 = dmin * m;
-                get_scale_min_k4(is++, scales, sc, m);
-                float d2 = d * sc, m2 = dmin * m;
-                const uint8_t* q = qs + (j >> 1);
-                const float* xj = xb + j;
-                for (int l = 0; l < 32; l++) {
-                    sum += (d1 * (q[l] & 0xF) - m1) * xj[l];
-                    sum += (d2 * (q[l] >>  4) - m2) * xj[l + 32];
+                uint8_t sc0, m0, sc1, m1;
+                get_scale_min_k4(is++, scales, sc0, m0);
+                get_scale_min_k4(is++, scales, sc1, m1);
+                const uint8_t* q = qs + (j >> 1);   // 32 bytes per 64-element group
+                const float* xl = xb + j;           // low nibbles
+                const float* xh = xb + j + 32;      // high nibbles
+                float dotl, doth;
+#ifdef SWLLM_AVX2
+                // 32 bytes -> 4 chunks of 8; each byte yields one low-nibble and
+                // one high-nibble element, so both dots are built in one pass.
+                const __m256i m0F = _mm256_set1_epi32(0x0F);
+                __m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+                __m256 h0 = _mm256_setzero_ps(), h1 = h0, h2 = h0, h3 = h0;
+                __m256i v;
+                v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(q)));
+                l0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(v, m0F)),
+                                     _mm256_loadu_ps(xl), l0);
+                h0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(v, 4)),
+                                     _mm256_loadu_ps(xh), h0);
+                v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(q + 8)));
+                l1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(v, m0F)),
+                                     _mm256_loadu_ps(xl + 8), l1);
+                h1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(v, 4)),
+                                     _mm256_loadu_ps(xh + 8), h1);
+                v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(q + 16)));
+                l2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(v, m0F)),
+                                     _mm256_loadu_ps(xl + 16), l2);
+                h2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(v, 4)),
+                                     _mm256_loadu_ps(xh + 16), h2);
+                v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(q + 24)));
+                l3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(v, m0F)),
+                                     _mm256_loadu_ps(xl + 24), l3);
+                h3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(v, 4)),
+                                     _mm256_loadu_ps(xh + 24), h3);
+                dotl = sw_hsum256(_mm256_add_ps(_mm256_add_ps(l0, l1),
+                                                _mm256_add_ps(l2, l3)));
+                doth = sw_hsum256(_mm256_add_ps(_mm256_add_ps(h0, h1),
+                                                _mm256_add_ps(h2, h3)));
+#else
+                dotl = 0.0f; doth = 0.0f;
+                float a0=0,a1=0,a2=0,a3=0, c0=0,c1=0,c2=0,c3=0;
+                for (int l = 0; l < 32; l += 4) {
+                    a0 += (q[l+0] & 0xF) * xl[l+0]; c0 += (q[l+0] >> 4) * xh[l+0];
+                    a1 += (q[l+1] & 0xF) * xl[l+1]; c1 += (q[l+1] >> 4) * xh[l+1];
+                    a2 += (q[l+2] & 0xF) * xl[l+2]; c2 += (q[l+2] >> 4) * xh[l+2];
+                    a3 += (q[l+3] & 0xF) * xl[l+3]; c3 += (q[l+3] >> 4) * xh[l+3];
                 }
+                dotl = (a0 + a1) + (a2 + a3);
+                doth = (c0 + c1) + (c2 + c3);
+#endif
+                const int g0 = j >> 5;
+                sum += d * sc0 * dotl - dmin * m0 * xg[g0];
+                sum += d * sc1 * doth - dmin * m1 * xg[g0 + 1];
             }
         }
         out[i] = sum;
     }
 }
+
 
 // Fused Q5_K dequantize + transposed matmul: out[N] = x[K] · W[N×K]
 // W is in Q5_K format: 256-element blocks, each block = d_f16(2)+dmin_f16(2)+scales(12)+qh(32)+qs(128) = 176 bytes.

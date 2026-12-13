@@ -20,7 +20,7 @@ set(LLM_SOURCES src/main.cpp)
 
 # Compiler flags
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    add_compile_options(-O2 -Wall -Wextra -Wpedantic)
+    add_compile_options(-O3 -Wall -Wextra -Wpedantic)
 elseif(MSVC)
     add_compile_options(/W3 /O2)
 endif()
