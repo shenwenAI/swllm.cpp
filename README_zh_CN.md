@@ -35,7 +35,7 @@
 - **多平台 GPU 加速** — CUDA (NVIDIA)、**Vulkan**（通吃 AMD / Intel 核显与 Arc / NVIDIA，用 g++ 或 clang 就能编，不需要厂商工具链）、Intel GPU（SYCL/DPC++，Arc 与核显，基于 oneAPI）
 - **纯 CPU 模式** — 优化的 AVX2/AVX512 CPU 推理，无需 GPU
 - **单头文件设计** — 头文件库，易于集成
-- **多种模型格式** — 直接支持 HuggingFace 格式和 GGUF（所有量化类型）
+- **多种模型格式** — 直接支持 HuggingFace 格式和 GGUF（标准 / K-quant / FP8 类型；IQ 系列未实现）
 - **完整 GGUF 量化支持** — F32、F16、FP8、Q2/Q3/Q4/Q5/Q6/Q8 所有变体（K_M/K_S/K_L/IQ_XS/IQ_XM/IQ_XL）
 - **OpenAI 兼容 API** — `/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health`；每连接一线程的并发服务器
 - **内置 Web 聊天界面** — 访问 `/` 即用；中英日三语、流式输出、工具确认弹窗、思考过程折叠展示；刷新页面不丢对话与进行中的生成
@@ -56,22 +56,46 @@
 | **Kimi 2.5** | Kimi-k1.5, Kimi-Dev | 长上下文 Transformer | HF + GGUF |
 | **DeepSeek V3** | DeepSeek-V3, V3.1 | MoE + 多 token | HF + GGUF |
 
+> **采信任何 `--gpu` 数字之前先读这一段。** 设备驻留 CUDA 管线仍然可能拒绝某个模型，
+> 此时 `--gpu` 会把模型加载进来、却**静默地跑 CPU 前向**。启动日志会打印其中之一：
+>
+>     Device-resident forward: active (238 MB on GPU)              <- 真的在 GPU 上
+>     Device-resident forward: unsupported weight type 6 ... falling back
+>
+> 拒绝的条件是：模型是 MoE、`head_dim <= 0`、或**任一**张量使用了设备内核未实现的类型。
+> 已实现的类型是 `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`；注意 `Q5_0`、`Q4_0`、
+> `Q3_K`、`Q2_K` 以及混合类型的 `UD-*` 文件**不在**其中，所以文件里只要有一个这样的张量，
+> 整个模型就失去 GPU 驻留。在下述 RoPE 修复之前，所有非 Qwen 架构也会在这里被拒绝 ——
+> 这正是 Llama/Gemma/Mistral 的 GGUF 过去在 `--gpu` 下跑 CPU 的原因。
+
 ### 主流模型
 
-| 模型系列 | 变体 | 架构 | 备注 |
-|----------|------|------|------|
-| **LLaMA 3/3.1** | 8B, 70B, 405B | 标准 Transformer | 完整支持 |
-| **Mistral** | 7B, Mixtral 8x7B | GQA + MoE | 完整支持 |
-| **Gemma 2/3** | 2B, 9B, 27B | Google 的 LLaMA 变体 | 完整支持 |
-| **Phi 3/4** | Phi-3-mini, Phi-4 | 微软小模型 | 完整支持 |
-| **Yi 1.5** | 6B, 9B, 34B | LLaMA 兼容 | 完整支持 |
-| **Baichuan 2** | 7B, 13B | 中文 LLM | 完整支持 |
-| **InternLM 2.5** | 7B, 20B | 上海 AI Lab | 完整支持 |
-| **GLM-4** | GLM-Edge, GLM-Air | 智谱 AI | 完整支持 |
-| **Command-R+** | Cohere R+ | 企业 RAG | 完整支持 |
-| **Falcon H1** | Falcon-H1-7B | TII UAE | 完整支持 |
-| **StableLM 2** | 1.6B, 12B | Stability AI | 完整支持 |
-| **OLMo 2** | 7B, 13B | AI2 开放模型 | 完整支持 |
+以下状态在 Tesla V100-SXM2-32GB (sm_70) + Xeon Gold 6133 上用贪婪解码
+（`-t 0 --top-k 1`）实测验证，不是从权重名映射推断的：
+
+| 模型系列 | 验证型号 | CPU 输出 | GPU 设备驻留 | 备注 |
+|----------|----------|----------|--------------|------|
+| **Qwen3.5**（dense） | 0.8B / 9B / 27B `Q4_K_M` | ✅ 连贯 | ✅ 是 | 混合注意力 + GatedDeltaNet |
+| **LLaMA 3.2** | 1B, 3B `Q4_K_M` | ✅ 连贯 | ✅ 是 | `arch=llama` |
+| **SmolLM2** | 1.7B `Q4_K_M` | ✅ 连贯 | ✅ 是 | `arch=llama` |
+| **Mistral / Ministral** | Ministral-3-3B `Q4_K_M` | ✅ 连贯 | ✅ 是 | `arch=mistral3` |
+| **Gemma 3** | 1B `Q4_K_M` | ❌ 输出噪声 | ❌ 回退 | 两个独立缺口，见下 |
+| **Phi-4** | Phi-4-mini `Q4_K_M` | ❌ 加载失败 | — | `missing weights for layer 0` |
+| **Qwen MoE** | Qwen4-35B-A3B | ❌ 加载失败 | ❌ | MoE 与分片 GGUF 均不支持 |
+
+**Gemma 3** 因两个互相独立的原因失败，目前只修好了一个：
+
+1. 它的 RMSNorm 是 `rmsnorm(x) * (1 + w)`。llama.cpp 在加载时加 1.0，所以 GGUF 存的是
+   原始权重。swllm 此前只在 HF 路径为 Qwen3.5 做这件事；GGUF 路径现在会对
+   `gemma`/`gemma2`/`gemma3`/`gemma3n` 应用同样的补偿。
+2. 它仍然需要滑动窗口注意力（gemma3 的 local/global 层交替）以及按层类型不同的
+   RoPE theta，两者都未实现。它还会撞上权重类型门禁：
+   `unsloth/gemma-3-1b-it-GGUF` 的 `Q4_K_M` 文件里含 `Q5_0`（类型 6）张量，
+   因此同样失去 GPU 驻留。
+
+本 README 早先版本中标为"完整支持"的系列 —— Yi 1.5、Baichuan 2、InternLM 2.5、GLM-4、
+Command-R+、Falcon H1、StableLM 2、OLMo 2 —— 从未经过端到端验证，应视为**未测试**。
+某个架构有权重名映射，与该架构真能跑起来，是两件事。
 
 ### 自定义架构支持
 
@@ -501,19 +525,21 @@ make -j$(nproc)
 # 直接加载 HuggingFace 格式模型（无需转换）
 ./swllm -m ./Qwen3-0.6B/ -p "你好，世界！"
 
-# 自定义参数
-./swllm -m model.gguf -p "解释量子计算：" -n 256 -t 8
+# 自定义参数（-n = 最大生成数，--threads = CPU 线程数）
+./swllm -m model.gguf -p "解释量子计算：" -n 256 --threads 8
 
 # 交互式聊天模式
 ./swllm -m model.gguf -i
 
 # CPU 模式（当编译时未启用 GPU 支持）
-./swllm -m model.gguf -p "你好！" -t 16
+./swllm -m model.gguf -p "你好！" --threads 16
 
-# 使用任意 GGUF 量化格式（Q2_K 到 Q8_0，IQ2_XXS 到 IQ4_XL）
+# 使用任意受支持的 GGUF 量化格式（完整列表见下表）
 ./swllm -m model-Q4_K_M.gguf -p "测试"
-./swllm -m model-IQ2_XXS.gguf -p "测试"
 ./swllm -m model-Q8_0.gguf -p "测试"
+
+# 定长基准测试：忽略 EOS，保证生成满 -n 个 token
+./swllm -m model-Q4_K_M.gguf -p "测试" -n 200 --ignore-eos -t 0 --top-k 1
 ```
 
 ### 启动 HTTP 服务器
@@ -552,6 +578,63 @@ curl -N http://localhost:8080/v1/chat/completions \
 
 ---
 
+## 基准测试
+
+单节点实测：Tesla V100-SXM2-32GB（sm_70，80 SM，~900 GB/s HBM2）+ Intel Xeon Gold
+6133，cgroup 配额 **9.2 核**，CUDA 12.6.85，`-march=native`。对照组是同一轮会话内构建的
+llama.cpp master `e68935ee8bf4`（`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70
+-DGGML_NATIVE=ON`）。两边都用 9 线程（`-t 9` / `--threads 9`）、贪婪解码、
+`-n 200` 配 `--ignore-eos`，因此 decode 是在固定 token 数上测的。
+
+**下表每一对都是紧挨着测的。** 这是 80 核共享宿主上的 9.2 核切片，同一格在相隔数小时的
+四个时刻分别测得 28.5 / 18.7 / 35.1 / 27.5 tok/s，所以用不同时刻的两次运行去算比值没有
+意义。完整方法学说明（包括一次让某个 pass 慢了 1.5-1.9 倍的页缓存效应）见
+`BENCHMARK_V100.md`。
+
+### GPU decode（tok/s，越高越好）
+
+| 模型 | llama.cpp | swllm | 达成率 |
+|---|---:|---:|---:|
+| Ministral-3-3B-Instruct Q4_K_M | 158.3 | 138.1 | **87.3%** |
+| Qwen3.5-0.8B BF16 | 247.8 | 171.8 | 69.3% |
+| SmolLM2-1.7B-Instruct Q4_K_M | 330.3 | 214.2 | 64.9% |
+| Llama-3.2-3B-Instruct Q4_K_M | 216.6 | 138.7 | 64.0% |
+| Llama-3.2-1B-Instruct Q4_K_M | 464.3 | 285.7 | 61.5% |
+| Qwen3.6-27B Q4_K_M | 37.2 | 21.4 | 57.5% |
+| Qwen3.5-9B Q4_K_M | 103.4 | 53.5 | 51.8% |
+| Qwen3.5-0.8B Q4_K_M | 359.2 | 185.9 | 51.8% |
+| Qwen3.5-0.8B Q8_0 | 333.6 | 167.6 | 50.2% |
+
+### CPU decode（tok/s，9 线程）
+
+| 模型 | llama.cpp | swllm | 达成率 |
+|---|---:|---:|---:|
+| Qwen3.5-0.8B BF16 | 18.4 | 21.4 | **116.2%** |
+| Qwen3.5-0.8B Q8_0 | 21.0 | 18.5 | **88.0%** |
+| Qwen3.5-0.8B Q4_K_M | 27.5 | 10.5 | 38.1% |
+| Qwen3.6-27B Q4_K_M | 1.71 | 0.70 | 40.9% |
+| Qwen3.5-9B Q4_K_M | 5.5 | 1.8 | 33.0% |
+
+Q4_K_M 落后的原因很具体：ggml 的 `vec_dot_q4_K` 把 x **量化成 int8** 后走整数
+`_mm256_maddubs_epi16`，而本实现是把权重解成 float 再走 FMA。Q8_0 与 BF16 已达/超标，
+说明差距在 K-quant 的整数点积路径，不在框架开销。
+
+### prefill 不具竞争力，且原因是结构性的
+
+`Model::forward()` 一次只处理一个 token，prefill 就是对其循环调用；llama.cpp 把整个
+prompt 批处理，于是权重只读一次服务 N 个 token，而不是读 N 次。Qwen3.5-0.8B pp512：
+llama.cpp 约 11600-15000 tok/s，swllm 约 193。批处理需要 ① 批量量化 GEMM（现在的
+`sy_gemv` 是 batch=1）② 带因果掩码的批量 attention。混合架构还有天花板：Qwen3.5 多数层
+是 GatedDeltaNet **递归**层，状态逐 token 更新，本质上无法跨 token 批处理，只有
+full-attention 层与 FFN（约占一半元素工作量）可批。
+
+### GPU 剩余差距在哪里
+
+不在 kernel launch。整 token 的 CUDA Graph 捕获已实现（`SWLLM_GRAPH=1`），但**实测中性**
+—— 0.8B 为 177.4 vs 177.9 tok/s，9B 为 52.4 vs 52.6，均在噪声内。decode 每 token 发出
+约 600 个内核、每个只碰 1024 宽的向量，成本在 GPU 侧对大量微小内核的执行与调度，
+图消不掉。真正的杠杆是**融合**，见 `OPTIMIZATION_GUIDE.md`。
+
 ## 命令行选项
 
 | 选项 | 描述 | 默认值 |
@@ -561,7 +644,9 @@ curl -N http://localhost:8080/v1/chat/completions \
 | `-s <text>` | 系统提示词 | `You are a helpful assistant.` |
 | `-n <num>` | 最大生成 token 数 | 256 |
 | `-c <num>` | 上下文长度上限 | 模型值，自动截断至 16384 |
-| `-t <num>` | CPU 线程数 | 自动 |
+| `-t <num>` | 采样**温度** —— 不是线程数，线程数见 `--threads` | 0.8 |
+| `--threads <num>` | CPU 后端的 OpenMP 工作线程数 | OpenMP 默认 |
+| `--ignore-eos` | 越过 EOS 继续生成，保证产出满 `-n` 个 token。与 `llama-bench` 的口径一致（它从不提前停止）；不加这个开关，decode 基准测到的只是模型自己想输出的长度 | 关闭 |
 | `--temperature/--top-k/--top-p/--repeat-penalty/--seed` | 采样控制 | 0.8 / 40 / 0.9 / 1.1 / 随机 |
 | `--gpu` / `--cpu` | 选择 GPU（按构建为 CUDA 或 SYCL）或 CPU 后端 | CPU |
 | `-i` | 交互式聊天模式 | 禁用 |
@@ -578,7 +663,18 @@ curl -N http://localhost:8080/v1/chat/completions \
 
 ## 量化格式
 
-swllm.cpp 支持**所有 GGUF 量化类型**，包括标准格式、K-Means 变体和 IQ 系列。根据你的硬件限制和质量需求选择合适的格式。
+swllm.cpp 支持标准 GGUF 类型、K-quant 家族与 FP8 类型。**IQ 系列未实现** ——
+`src/gguf.h` 的类型枚举里没有 `GGML_TYPE_IQ*`，IQ 文件根本无法加载。
+
+已支持：`F32` `F16` `BF16` `F8_E4M3` `F8_E5M2` `Q4_0` `Q4_1` `Q5_0` `Q5_1` `Q8_0`
+`Q8_1` `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K`。
+
+**其中哪些真能跑在 GPU 上，取决于后端。** 设备驻留 CUDA 管线只实现了
+`F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`。其他任何类型 —— `Q2_K`、`Q3_K`、
+`Q4_0`、`Q5_0`，以及张量跨多种格式的 `UD-*` 文件 —— 即使加了 `--gpu` 也会加载模型但
+执行 **CPU** 前向，并打印 `Device-resident forward: unsupported weight type ...
+falling back`。**文件里只要有一个这样的张量，整个模型就失去 GPU 驻留。**
+采信任何 `--gpu` 数字前，先确认启动日志里是 `Device-resident forward: active`。
 
 ### 硬件兼容性指南
 
@@ -598,9 +694,10 @@ swllm.cpp 支持**所有 GGUF 量化类型**，包括标准格式、K-Means 变�
 ```
 🎯 大多数用户：Q4_K_M（质量/速度/内存的最佳平衡）
 🏆 质量优先：Q5_K_M 或 Q6_K（优秀质量，合理大小）
-💾 内存受限：Q3_K_M 或 IQ3_XS（最小空间内的良好质量）
+💾 内存受限：Q3_K_M（最小空间内的良好质量）
 🔬 最高质量：Q8_0 或 BF16（近乎无损，需要高显存）
-⚡ 超低内存：IQ2_XXS 或 Q2_K（最低可用质量）
+⚡ 超低内存：Q2_K（最低可用质量）
+⚠️  IQ2_*/IQ3_*/IQ4_* 系列未实现 —— 不要选
 ```
 
 > **提示：** 对于大多数用例，**Q4_K_M** 提供了质量、速度和内存使用的最佳平衡。对于追求最大质量且减小体积的用户，使用 **Q5_K_M** 或 **Q6_K**。测试多种格式以找到最适合你特定硬件和用例的选择。

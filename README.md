@@ -35,7 +35,7 @@ A lightweight, high-performance LLM (Large Language Model) inference engine writ
 - **Multi-Platform GPU Acceleration** — CUDA (NVIDIA), **Vulkan** (any vendor: AMD, Intel iGPU/Arc, NVIDIA — builds with plain g++/clang, no vendor toolkit), and Intel GPU via SYCL/DPC++ (Arc & iGPU, oneAPI)
 - **CPU-Only Mode** — Optimized AVX2/AVX512 CPU inference without GPU
 - **Single Header Design** — Header-only library for easy integration
-- **Multiple Model Formats** — Direct HuggingFace format & GGUF support (all quantization types)
+- **Multiple Model Formats** — Direct HuggingFace format & GGUF support (standard, K-quant and FP8 types; the IQ series is not implemented)
 - **Complete GGUF Quantization** — F32, F16, FP8, Q2/Q3/Q4/Q5/Q6/Q8 all variants (K_M/K_S/K_L/IQ_XS/IQ_XM/IQ_XL)
 - **OpenAI-Compatible API** — `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`; concurrent thread-per-connection server
 - **Built-in Web Chat UI** — Served at `/` with i18n (en/zh/ja), streaming, tool-confirmation dialogs, collapsible thinking blocks; chat history and in-flight generations survive page refresh
@@ -58,20 +58,49 @@ A lightweight, high-performance LLM (Large Language Model) inference engine writ
 
 ### Mainstream Models
 
-| Model Family | Variants | Architecture | Notes |
-|--------------|----------|--------------|-------|
-| **LLaMA 3/3.1** | 8B, 70B, 405B | Standard Transformer | Full support |
-| **Mistral** | 7B, Mixtral 8x7B | GQA + MoE | Full support |
-| **Gemma 2/3** | 2B, 9B, 27B | Google's LLaMA variant | Full support |
-| **Phi 3/4** | Phi-3-mini, Phi-4 | Microsoft small models | Full support |
-| **Yi 1.5** | 6B, 9B, 34B | LLaMA-compatible | Full support |
-| **Baichuan 2** | 7B, 13B | Chinese LLM | Full support |
-| **InternLM 2.5** | 7B, 20B | Shanghai AI Lab | Full support |
-| **GLM-4** | GLM-Edge, GLM-Air | Zhipu AI | Full support |
-| **Command-R+** | Cohere R+ | Enterprise RAG | Full support |
-| **Falcon H1** | Falcon-H1-7B | TII UAE | Full support |
-| **StableLM 2** | 1.6B, 12B | Stability AI | Full support |
-| **OLMo 2** | 7B, 13B | AI2 Open Model | Full support |
+> **Read this before trusting a `--gpu` number.** The device-resident CUDA
+> pipeline can still decline a model, in which case `--gpu` loads it but silently
+> runs the **CPU** forward. Startup prints one of:
+>
+>     Device-resident forward: active (238 MB on GPU)              <- really on the GPU
+>     Device-resident forward: unsupported weight type 6 ... falling back
+>
+> It declines when the model is MoE, when `head_dim <= 0`, or when **any** tensor
+> uses a type the device kernels do not implement. Those types are
+> `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`; note that `Q5_0`, `Q4_0`,
+> `Q3_K`, `Q2_K` and the mixed-type `UD-*` files are **not** in that set, so a
+> single such tensor anywhere in the file disables GPU residency for the whole
+> model. Before the RoPE fix described below, every non-Qwen architecture was also
+> refused here, which is why Llama/Gemma/Mistral GGUF files used to run on CPU
+> under `--gpu`.
+
+Verified on Tesla V100-SXM2-32GB (sm_70) + Xeon Gold 6133 with greedy decoding
+(`-t 0 --top-k 1`), not inferred from the weight-name mapping:
+
+| Model Family | Verified on | CPU output | GPU device-resident | Notes |
+|--------------|-------------|------------|---------------------|-------|
+| **Qwen3.5** (dense) | 0.8B / 9B / 27B `Q4_K_M` | ✅ coherent | ✅ yes | Hybrid attention + GatedDeltaNet |
+| **LLaMA 3.2** | 1B, 3B `Q4_K_M` | ✅ coherent | ✅ yes | `arch=llama` |
+| **SmolLM2** | 1.7B `Q4_K_M` | ✅ coherent | ✅ yes | `arch=llama` |
+| **Mistral / Ministral** | Ministral-3-3B `Q4_K_M` | ✅ coherent | ✅ yes | `arch=mistral3` |
+| **Gemma 3** | 1B `Q4_K_M` | ❌ produces noise | ❌ falls back | Two separate gaps, see below |
+| **Phi-4** | Phi-4-mini `Q4_K_M` | ❌ load error | — | `missing weights for layer 0` |
+| **Qwen MoE** | Qwen4-35B-A3B | ❌ load error | ❌ | MoE and split GGUF both unsupported |
+
+**Gemma 3** fails for two independent reasons, only one of which is fixed:
+
+1. Its RMSNorm is `rmsnorm(x) * (1 + w)`. llama.cpp adds the 1.0 at load time, so
+   GGUF files store the raw weight. swllm only did this on the HF path for
+   Qwen3.5; the GGUF path now applies it for `gemma`/`gemma2`/`gemma3`/`gemma3n`.
+2. It still needs sliding-window attention (gemma3 alternates local and global
+   layers) and per-layer-type RoPE theta, neither of which is implemented. It also
+   trips the weight-type gate: `unsloth/gemma-3-1b-it-GGUF`'s `Q4_K_M` file
+   contains `Q5_0` tensors (type 6), so it loses GPU residency as well.
+
+Families listed in earlier revisions of this README as "Full support" — Yi 1.5,
+Baichuan 2, InternLM 2.5, GLM-4, Command-R+, Falcon H1, StableLM 2, OLMo 2 — were
+never verified end to end and should be treated as **untested**. Having weight-name
+mapping for an architecture is not the same as that architecture running.
 
 ### Custom Architecture Support
 
@@ -251,19 +280,21 @@ make -j$(nproc)
 # Load HuggingFace format model directly (no conversion needed)
 ./swllm -m ./Qwen3-0.6B/ -p "Hello, world!"
 
-# With custom parameters
-./swllm -m model.gguf -p "Explain quantum computing:" -n 256 -t 8
+# With custom parameters (-n = max tokens, --threads = CPU workers)
+./swllm -m model.gguf -p "Explain quantum computing:" -n 256 --threads 8
 
 # Interactive chat mode
 ./swllm -m model.gguf -i
 
 # CPU-only mode (when built without GPU support)
-./swllm -m model.gguf -p "Hello!" -t 16
+./swllm -m model.gguf -p "Hello!" --threads 16
 
-# Use any GGUF quantization format (Q2_K to Q8_0, IQ2_XS to IQ4_XL)
+# Any supported GGUF quantization (see the table below for the exact list)
 ./swllm -m model-Q4_K_M.gguf -p "Test"
-./swllm -m model-IQ2_XXS.gguf -p "Test"
 ./swllm -m model-Q8_0.gguf -p "Test"
+
+# Fixed-length benchmark run: ignore EOS so -n tokens are always generated
+./swllm -m model-Q4_K_M.gguf -p "Test" -n 200 --ignore-eos -t 0 --top-k 1
 ```
 
 ### Start HTTP Server
@@ -300,6 +331,65 @@ curl -N http://localhost:8080/v1/chat/completions \
 
 **Authentication.** When `--api-key` is set, all `/v1/*` routes require `Authorization: Bearer <key>` (the Web UI has a key field; `/` and `/health` stay open). Server-side tools (`/v1/tools/execute`: shell / code interpreter / file editor / web search) execute on the host and are **refused unless the server runs with `--api-key`** — never expose them unauthenticated.
 
+## Benchmarks
+
+Measured on one node: Tesla V100-SXM2-32GB (sm_70, 80 SM, ~900 GB/s HBM2) +
+Intel Xeon Gold 6133 under a **9.2-core** cgroup quota, CUDA 12.6.85,
+`-march=native`. Reference is llama.cpp master `e68935ee8bf4` built in the same
+session with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_NATIVE=ON`.
+Both engines get 9 threads (`-t 9` / `--threads 9`), greedy decoding, and
+`-n 200` with `--ignore-eos` so decode is measured over a fixed token count.
+
+**Every pair below was measured back to back.** This is a 9.2-core slice of a
+shared 80-core host, and the same cell measured 28.5 / 18.7 / 35.1 / 27.5 tok/s at
+four different times hours apart, so a ratio built from runs taken at different
+moments is not meaningful. Full method notes, including a page-cache effect that
+cost 1.5-1.9x on one pass, are in `BENCHMARK_V100.md`.
+
+### GPU decode (tok/s, higher is better)
+
+| model | llama.cpp | swllm | attainment |
+|---|---:|---:|---:|
+| Ministral-3-3B-Instruct Q4_K_M | 158.3 | 138.1 | **87.3%** |
+| Qwen3.5-0.8B BF16 | 247.8 | 171.8 | 69.3% |
+| SmolLM2-1.7B-Instruct Q4_K_M | 330.3 | 214.2 | 64.9% |
+| Llama-3.2-3B-Instruct Q4_K_M | 216.6 | 138.7 | 64.0% |
+| Llama-3.2-1B-Instruct Q4_K_M | 464.3 | 285.7 | 61.5% |
+| Qwen3.6-27B Q4_K_M | 37.2 | 21.4 | 57.5% |
+| Qwen3.5-9B Q4_K_M | 103.4 | 53.5 | 51.8% |
+| Qwen3.5-0.8B Q4_K_M | 359.2 | 185.9 | 51.8% |
+| Qwen3.5-0.8B Q8_0 | 333.6 | 167.6 | 50.2% |
+
+### CPU decode (tok/s, 9 threads)
+
+| model | llama.cpp | swllm | attainment |
+|---|---:|---:|---:|
+| Qwen3.5-0.8B BF16 | 18.4 | 21.4 | **116.2%** |
+| Qwen3.5-0.8B Q8_0 | 21.0 | 18.5 | **88.0%** |
+| Qwen3.5-0.8B Q4_K_M | 27.5 | 10.5 | 38.1% |
+| Qwen3.6-27B Q4_K_M | 1.71 | 0.70 | 40.9% |
+| Qwen3.5-9B Q4_K_M | 5.5 | 1.8 | 33.0% |
+
+### Prefill is not competitive, and the reason is structural
+
+`Model::forward()` processes one token at a time and prefill just loops over it;
+llama.cpp batches the whole prompt, so weights are read once for N tokens instead
+of N times. On Qwen3.5-0.8B pp512: llama.cpp ~11600-15000 tok/s vs swllm ~193.
+Batching it needs a batched quantized GEMM (today's `sy_gemv` is batch=1) plus
+causally-masked batched attention. Note the ceiling on hybrid models: most
+Qwen3.5 layers are GatedDeltaNet **recurrent** layers whose state updates per
+token, so they cannot be batched across positions at all -- only the
+full-attention layers and the FFN (about half the element work) can.
+
+### Where the remaining GPU gap is
+
+Not kernel launches. Whole-token CUDA Graph capture is implemented
+(`SWLLM_GRAPH=1`) and measured **neutral** -- 177.4 vs 177.9 tok/s on 0.8B,
+52.4 vs 52.6 on 9B, both inside noise. Decode here issues ~600 kernels per token
+that each touch a 1024-wide vector, so the cost is GPU-side execution and
+scheduling of many tiny kernels, which a graph does not remove. Fusing them is the
+lever. See `OPTIMIZATION_GUIDE.md`.
+
 ## Command Line Options
 
 | Option | Description | Default |
@@ -309,7 +399,9 @@ curl -N http://localhost:8080/v1/chat/completions \
 | `-s <text>` | System prompt | `You are a helpful assistant.` |
 | `-n <num>` | Maximum tokens to generate | 256 |
 | `-c <num>` | Context length cap | model's, auto-capped to 16384 |
-| `-t <num>` | CPU threads | auto |
+| `-t <num>` | Sampling **temperature** — *not* thread count, see `--threads` | 0.8 |
+| `--threads <num>` | CPU worker threads (OpenMP) for the CPU backend | OpenMP default |
+| `--ignore-eos` | Keep generating past EOS, so `-n` tokens are always produced. Matches `llama-bench`, which never stops early; without it a decode benchmark measures however many tokens the model felt like emitting | off |
 | `--temperature/--top-k/--top-p/--repeat-penalty/--seed` | Sampling controls | 0.8 / 40 / 0.9 / 1.1 / random |
 | `--gpu` / `--cpu` | Select GPU (CUDA or SYCL per build) or CPU backend | CPU |
 | `-i` | Interactive chat mode | Disabled |
@@ -324,7 +416,11 @@ curl -N http://localhost:8080/v1/chat/completions \
 
 ## Quantization Formats
 
-swllm.cpp supports **all GGUF quantization types**, including standard formats, K-Means variants, and the IQ series. Choose the right format based on your hardware constraints and quality requirements.
+swllm.cpp supports the standard GGUF types, the K-quant family and the FP8 types. **The IQ series is not implemented** — there is no `GGML_TYPE_IQ*` in the format enum, so IQ files cannot be loaded.
+
+Supported: `F32` `F16` `BF16` `F8_E4M3` `F8_E5M2` `Q4_0` `Q4_1` `Q5_0` `Q5_1` `Q8_0` `Q8_1` `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K`.
+
+**Which of those actually run on the GPU depends on the backend.** The device-resident CUDA pipeline implements `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K` only. For any other type — `Q2_K`, `Q3_K`, `Q4_0`, `Q5_0`, and the mixed-type `UD-*` files whose tensors span several formats — `--gpu` still loads the model but runs the **CPU** forward path, printing `Device-resident forward: unsupported weight type ... falling back`. Check for `Device-resident forward: active` in the startup log before trusting a `--gpu` number. On the CPU backend every supported type has a fused kernel except the rarely used `Q4_1`/`Q5_1`/`Q8_1`, which dequantize to a temporary F32 buffer.
 
 ### Hardware Compatibility Guide
 
@@ -387,29 +483,22 @@ swllm.cpp supports **all GGUF quantization types**, including standard formats, 
 |--------|---------|-------|----------|
 | **BF16** | **Maximum** | Fast | Research/Development (24GB+) |
 
-#### Integer Quantization (IQ Series - Advanced)
+#### Integer Quantization (IQ Series) — NOT SUPPORTED
 
-The IQ series provides improved quality at ultra-low bitrates using advanced quantization techniques.
-
-| Format | Quality | Speed | Best For |
-|--------|---------|-------|----------|
-| **IQ2_XXS** | Fair | Slow | Extreme memory constraints |
-| **IQ2_XS** | Fair | Slow | Extreme memory constraints |
-| **IQ2_XXL** | Good | Medium | Low VRAM alternative to Q2_K |
-| **IQ3_XXS** | Good | Medium | Alternative to Q3_K_S |
-| **IQ3_XS** | Good | Medium | Alternative to Q3_K_M |
-| **IQ3_XXL** | Very Good | Medium | Alternative to Q3_K_L |
-| **IQ4_XS** | Very Good | Fast | Alternative to Q4_K_S |
-| **IQ4_XL** | Excellent | Fast | Alternative to Q4_K_M |
+There is no `GGML_TYPE_IQ*` in the format enum (`src/gguf.h`), so IQ files cannot be
+loaded at all. Earlier revisions of this README tabulated eight IQ formats with
+quality and speed ratings; none of them were implemented. Use `Q2_K` / `Q3_K_*` for
+low-bitrate work instead.
 
 ### Quick Selection Guide
 
 ```
 🎯 Most Users: Q4_K_M (best balance of quality/speed/memory)
 🏆 Quality Focus: Q5_K_M or Q6_K (excellent quality with reasonable size)
-💾 Memory Constrained: Q3_K_M or IQ3_XS (good quality in minimal space)
+💾 Memory Constrained: Q3_K_M (good quality in minimal space)
 🔬 Maximum Quality: Q8_0 or BF16 (near-lossless, requires high VRAM)
-⚡ Ultra-Low Memory: IQ2_XXS or Q2_K (minimum viable quality)
+⚡ Ultra-Low Memory: Q2_K (minimum viable quality)
+⚠️  IQ2_*/IQ3_*/IQ4_* are not implemented -- do not pick them
 ```
 
 > **Tip:** For most use cases, **Q4_K_M** offers the best balance of quality, speed, and memory usage. For maximum quality with reduced size, use **Q5_K_M** or **Q6_K**. Test multiple formats to find the optimal choice for your specific hardware and use case.
@@ -624,7 +713,7 @@ cmake .. -DGPU_BACKEND=SYCL -DCMAKE_CXX_COMPILER=icpx
 
 ### CPU Optimization
 
-1. **CPU Threads** — Use `-t` to match your physical CPU core count (not hyperthreads)
+1. **CPU Threads** — Use `--threads` to match your physical core count (not hyperthreads). Under a container CPU quota, use the quota, not `nproc`: `cat /sys/fs/cgroup/cpu.max` and take `quota/period`. Oversubscribing a 9-core quota with 80 visible cores is measurably slower, and the auto default does not currently read the quota.
 2. **Quantization** — Q4_K_M offers the best balance of speed and quality
 3. **AVX512** — Enable AVX512 in BIOS if available for 2x CPU performance
 4. **Memory Bandwidth** — Dual/quad-channel RAM improves CPU inference speed
@@ -633,8 +722,8 @@ cmake .. -DGPU_BACKEND=SYCL -DCMAKE_CXX_COMPILER=icpx
 
 - **High-quality**: Q5_K_M or Q6_K
 - **Balanced**: Q4_K_M (recommended)
-- **Low-memory**: Q3_K_M or IQ3_XS
-- **Ultra-low-memory**: IQ2_XXS
+- **Low-memory**: Q3_K_M
+- **Ultra-low-memory**: Q2_K (the IQ series is not implemented)
 
 ## License
 
