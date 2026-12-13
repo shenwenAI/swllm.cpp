@@ -11,6 +11,7 @@
 | CPU 0.8B Q8_0 ≥ 80% | ≥16.8 tok/s | 18.5（**88.0%**） | ✅ 达成 |
 | CPU 0.8B BF16 ≥ 80% | ≥14.7 tok/s | 21.4（**116.2%**） | ✅ **反超** |
 | GPU Ministral-3-3B（追加的非 Qwen 覆盖） | — | 138.1（**87.3%**） | ✅ 达成 |
+| GPU 非原生量化类型（Q4_0 / Q3_K_S / 含 Q5_0 的 gemma） | 上 GPU | 149.0 / 150.3 / 169.6 | ✅ 由 3.7–5.1x 提速，达成率 39.9% / 41.1% / 62.2% |
 
 **本轮最有价值的产出不是速度，而是四个会让上述数字全部失去意义的缺陷**，其中三个在修之前
 没有任何测试能发现：
@@ -537,6 +538,77 @@ test 是 `n_prompt`(35)/`n_gen`(36)、吞吐是 `avg_ts`(41) —— 取错列会
    并对全词表（248320）做 `std::sort`。贪婪路径（`temperature <= 0`）有 argmax 快路，
    不受影响；但默认 `temperature=0.8` 会走全排序。改成 `partial_sort` 取 top-k 可省约 3.4x
    比较，缓冲复用可消除每 token 的 MB 级分配。
+
+### 3.7 Q4_1 / Q5_1 没有反量化器，张量被静默当作全零（commit `b1c96fc`）
+
+`dequantize()` 的 default 分支只打印 `unsupported quantization type` 就返回，**不写 dst**。
+而 CPU matmul 的回退分支喂给它的是值初始化的缓冲：
+
+```cpp
+std::vector<float> tmp(N * K);      // 全零
+dequantize(w.data, tmp.data(), N*K, w.type);
+cpu_matmul_transposed(out, x, tmp.data(), N, K);
+```
+
+于是这些张量贡献一个**零矩阵** —— 权重等于从模型里被删掉了。Qwen3.5-0.8B Q4_0 就会中招：
+它的配方把部分张量存成 Q4_1，一次运行在 stderr 打了 **3 条** `unsupported quantization
+type Q4_1`，而输出**看起来仍然合理**。这是最危险的一类失效：错了但不像错。
+
+Q4_1 / Q5_1 的块结构与 Q4_0 / Q5_0 相同（`ggml_type_size` 里早已写对：每 32 元素 20 / 24
+字节），只是多一个每块最小值、且没有对称偏移：
+
+```
+Q4_0:  y = d * (nibble - 8)        Q4_1:  y = d * nibble + m
+Q5_0:  y = d * (nibble5 - 16)      Q5_1:  y = d * nibble5 + m
+```
+
+nibble 配对沿用 Q4_0 的相邻方案（低 nibble = 元素 j，高 nibble = 元素 j+16），**这与 Q4_K
+不同**（Q4_K 是 l 与 l+32 配对）—— 正是 3.3 节里设备 GEMV 测试抓到过我搞错的那个点。
+同时把 default 分支改为显式 `memset(dst, 0, ...)`，让将来新增的不支持类型不会再次表现为
+"权重凭空消失"。
+
+Q8_1 有意不做：ggml 只把它当作自己点积内部的暂存格式，不写进 GGUF 文件，而本头文件给的尺寸
+（4+4+32）与 ggml 的 `block_q8_1` 不一致 —— 照这张表实现等于猜。
+
+效果（Qwen3.5-0.8B Q4_0，CPU，原始 prompt `The capital of France is`）：
+
+```
+修前: " the capital of France. The capital of the French is not a different one..."
+修后: " The capital of France is **Paris**. It serves..."
+```
+
+`unsupported quantization type` 由 3 条降为 **0 条**。
+
+---
+
+## 4ter. GPU：让所有可反量化的类型都跑在设备上（commit `b1c96fc`）
+
+`dqw()` 现在把没有原生设备内核的类型在**上传时一次性展开为 F32**，并登记该 buffer 的有效
+类型，于是 `sy_gemv` 自动选 F32 内核。登记表以设备指针为键、放在 `cuda_sy.cu` 内部，所以
+**没有任何 `sy_gemv` 调用点需要改动**，`forward_sycl`（与 SYCL/Vulkan 共享、本机无法编译）
+也完全没碰。原生类型仍保持紧凑布局 —— 那正是量化内核的意义所在。
+
+代价是显存：F32 每元素 4 字节，Q4_K 是 0.5625，所以完全展开的模型约占文件体积 **7 倍**的
+显存。走这条路的都是中小文件，付得起；分配失败时仍回退到既有的 CPU 路径。F16 能省一半，
+但需要宿主侧的 float→half 转换器，留作后续。
+
+V100-SXM2，`-n 200` 贪婪，与 llama.cpp 配对测量。这些模型此前在 `--gpu` 下跑的是 CPU 前向：
+
+| 模型 | llama.cpp | swllm 修前（CPU 回退） | swllm 修后（设备驻留） | 提升 | 达成率 |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.5-0.8B Q3_K_S | 365.4 | 38.4 | **150.3** | **3.9x** | 10.5% -> 41.1% |
+| Qwen3.5-0.8B Q4_0 | 373.4 | 38.6 | **149.0** | **3.9x** | 10.3% -> 39.9% |
+| gemma-3-1b-it Q4_K_M（含 Q5_0 张量） | 272.6 | 35.8 | **169.6** | **4.7x** | 13.1% -> 62.2% |
+
+**正确性证据**：Q3_K_S 的 GPU 与 CPU 输出**逐字节相同**（两侧都走同一个 `dequantize()`，
+一致即说明 F32 路线不只是快）。Q4_0 的 GPU 与 CPU 在首 token 分叉，属于近似平票下的 argmax
+翻转；gemma-3-1b-it 现在能驻留但输出仍是噪声 —— 它缺的是滑动窗口注意力与按层 RoPE theta
+（见 3.4），**不能因为这次改动就当作已修好**。
+
+MoE 仍然排除在外：没有任何后端实现 MoE 前向。
+
+至此，除 MoE 与分片 GGUF 外，**所有能被 swllm 加载的模型都能在 GPU 上跑设备驻留前向**
+（原始需求："让所有模型支持 GPU，即使是不认识的也要支持"）。
 
 ---
 

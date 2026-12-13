@@ -65,14 +65,18 @@ A lightweight, high-performance LLM (Large Language Model) inference engine writ
 >     Device-resident forward: active (238 MB on GPU)              <- really on the GPU
 >     Device-resident forward: unsupported weight type 6 ... falling back
 >
-> It declines when the model is MoE, when `head_dim <= 0`, or when **any** tensor
-> uses a type the device kernels do not implement. Those types are
-> `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`; note that `Q5_0`, `Q4_0`,
-> `Q3_K`, `Q2_K` and the mixed-type `UD-*` files are **not** in that set, so a
-> single such tensor anywhere in the file disables GPU residency for the whole
-> model. Before the RoPE fix described below, every non-Qwen architecture was also
-> refused here, which is why Llama/Gemma/Mistral GGUF files used to run on CPU
-> under `--gpu`.
+> It declines when the model is MoE, when `head_dim <= 0`, or when a tensor uses a
+> type that cannot be dequantized at all. The types with **native** device kernels
+> are `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`; anything else that
+> `dequantize()` understands (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, the
+> FP8 types) is expanded to F32 once at load time so the model still runs on the
+> GPU. That costs roughly 7x the file size in VRAM for a fully expanded model, and
+> if it does not fit, the CPU fallback still applies.
+>
+> Two older refusals are now gone: every non-Qwen architecture used to be refused
+> because `rope_neox` doubled as an architecture whitelist (so Llama/Gemma/Mistral
+> GGUF files ran the CPU forward under `--gpu`), and any non-native weight type used
+> to disable residency for the whole file.
 
 Verified on Tesla V100-SXM2-32GB (sm_70) + Xeon Gold 6133 with greedy decoding
 (`-t 0 --top-k 1`), not inferred from the weight-name mapping:
@@ -359,6 +363,9 @@ cost 1.5-1.9x on one pass, are in `BENCHMARK_V100.md`.
 | Qwen3.5-9B Q4_K_M | 103.4 | 53.5 | 51.8% |
 | Qwen3.5-0.8B Q4_K_M | 359.2 | 185.9 | 51.8% |
 | Qwen3.5-0.8B Q8_0 | 333.6 | 167.6 | 50.2% |
+| Qwen3.5-0.8B Q3_K_S | 365.4 | 150.3 | 41.1% |
+| Qwen3.5-0.8B Q4_0 | 373.4 | 149.0 | 39.9% |
+| gemma-3-1b-it Q4_K_M | 272.6 | 169.6 | 62.2% |
 
 ### CPU decode (tok/s, 9 threads)
 

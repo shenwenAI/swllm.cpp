@@ -62,11 +62,15 @@
 >     Device-resident forward: active (238 MB on GPU)              <- 真的在 GPU 上
 >     Device-resident forward: unsupported weight type 6 ... falling back
 >
-> 拒绝的条件是：模型是 MoE、`head_dim <= 0`、或**任一**张量使用了设备内核未实现的类型。
-> 已实现的类型是 `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`；注意 `Q5_0`、`Q4_0`、
-> `Q3_K`、`Q2_K` 以及混合类型的 `UD-*` 文件**不在**其中，所以文件里只要有一个这样的张量，
-> 整个模型就失去 GPU 驻留。在下述 RoPE 修复之前，所有非 Qwen 架构也会在这里被拒绝 ——
-> 这正是 Llama/Gemma/Mistral 的 GGUF 过去在 `--gpu` 下跑 CPU 的原因。
+> 拒绝的条件是：模型是 MoE、`head_dim <= 0`、或张量使用了**根本无法反量化**的类型。
+> 拥有**原生**设备内核的类型是 `F32` `F16` `BF16` `Q8_0` `Q4_K` `Q5_K` `Q6_K`；
+> 其余只要 `dequantize()` 认得的类型（`Q4_0`、`Q4_1`、`Q5_0`、`Q5_1`、`Q2_K`、`Q3_K`、
+> FP8 系列）都会在加载时一次性展开为 F32，模型因此仍能跑在 GPU 上。代价是完全展开的模型
+> 约占文件体积 7 倍的显存；放不下时仍会回退到 CPU。
+>
+> 两条旧的限制已经消除：过去所有非 Qwen 架构都会被拒（因为 `rope_neox` 同时充当架构白名单，
+> Llama/Gemma/Mistral 于是在 `--gpu` 下跑 CPU 前向）；过去任何非原生权重类型也会让整个文件
+> 失去 GPU 驻留。
 
 ### 主流模型
 
@@ -604,6 +608,9 @@ llama.cpp master `e68935ee8bf4`（`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70
 | Qwen3.5-9B Q4_K_M | 103.4 | 53.5 | 51.8% |
 | Qwen3.5-0.8B Q4_K_M | 359.2 | 185.9 | 51.8% |
 | Qwen3.5-0.8B Q8_0 | 333.6 | 167.6 | 50.2% |
+| Qwen3.5-0.8B Q3_K_S | 365.4 | 150.3 | 41.1% |
+| Qwen3.5-0.8B Q4_0 | 373.4 | 149.0 | 39.9% |
+| gemma-3-1b-it Q4_K_M | 272.6 | 169.6 | 62.2% |
 
 ### CPU decode（tok/s，9 线程）
 
