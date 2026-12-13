@@ -105,12 +105,17 @@ int main(int argc, char** argv) {
         sy_wait();
         double gpu = (now() - t0) / R;
 
-        // Warm the CPU path first: without this the single timed pass pays the
-        // cold-cache fault of a freshly written buffer and reads ~2x too slow.
-        cpu_gemv(hout.data(), h.data(), w, t.type, N, K);
+        // Time the CPU path on an ordinary heap buffer, NOT on `w`: w lives in the
+        // arena, i.e. memory mapped from a Vulkan device allocation, whose caching
+        // behaviour differs from malloc'd RAM, so reading it here measured the
+        // mapping rather than the kernel (it under-reported by ~4x against the
+        // engine's own CPU throughput).
+        std::vector<uint8_t> hostw(bytes);
+        memcpy(hostw.data(), w, bytes);
+        cpu_gemv(hout.data(), h.data(), hostw.data(), t.type, N, K);   // warm
         t0 = now();
         for (int i = 0; i < 5; i++)
-            cpu_gemv(hout.data(), h.data(), w, t.type, N, K);
+            cpu_gemv(hout.data(), h.data(), hostw.data(), t.type, N, K);
         double cpu = (now() - t0) / 5;
 
         double elems = (double)N * K;
