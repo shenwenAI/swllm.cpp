@@ -356,7 +356,7 @@ host-coherent 内存，CPU 和 GPU 直接共享同一块物理页，连搬运都
 
 | 环境变量 | 作用 |
 |---|---|
-| `SWLLM_VK_ARENA_MB` | arena 大小（MB，默认 2048）。BF16 的 0.8B 模型因为 LM head 以 F32 常驻，需要约 2.5 GB；量化模型小得多。空间不够时会明确报错并回退，不会静默出乱码 |
+| `SWLLM_VK_ARENA_MB` | arena 大小（MB，默认 2048）。Qwen3.5-0.8B 实测 BF16 占约 890 MB、Q4_K_M 占约 600 MB，默认值就够；换更大的模型再调高。空间不够时会明确报错并回退，不会静默出乱码 |
 | `SWLLM_VK_DEVICE` | 按设备名子串强制指定 GPU（例如填 `llvmpipe` 可在没有显卡时跑通后端） |
 | `SWLLM_VK_NOSUB` | 置 1 强制走 shared-memory 归约路径 |
 | `SWLLM_VK_CACHE_DIR` | 持久化 `VkPipelineCache` 的目录 |
@@ -367,16 +367,23 @@ host-coherent 内存，CPU 和 GPU 直接共享同一块物理页，连搬运都
 
 **实测数据 —— Intel UHD 630（CoffeeLake-S GT2）+ i3-9100T（4 核）+ 7.6 GB 内存，Mesa ANV（Vulkan 1.4.354），Qwen3.5-0.8B，`seed 42`，生成 96 token，2 次取中位：**
 
-| 权重 | CPU（g++ + OpenMP） | SYCL（icpx） | **Vulkan（g++）** |
-|---|---|---|---|
-| BF16（1436 MB） | 3.5 tok/s | 9.1 tok/s | 8.1 tok/s |
-| Q4_K_M（494 MB） | 3.4 tok/s | 7.6 tok/s | **8.2 tok/s** |
+四个 column 都用同一份代码重新编译，生成 96 token 的速度（tok/s）：
 
-两点说明，避免误读：SYCL 那一列是 `icpx` 编的，同一份 CPU 代码 icpx 比 g++ 快约 2 倍，所以这
-不是纯粹的「kernel 对 kernel」比较。而在 Q4_K_M 上 Vulkan 反而更快，原因是 SYCL 后端没有块量化
-GEMV，Q4_K/Q5_K 权重会退回 CPU 计算，本后端则真正跑在 GPU 上。
-batch=1 解码在这类机器上是**内存带宽受限**的，核显又和 CPU 共用同一条内存总线，所以核显的收益
-主要是把 GEMV 从核上摘走；换成独显（Arc / RDNA2）有独立显存，提升会更明显。
+| 权重 | CPU（g++） | CPU（icpx，不走 GPU） | SYCL（icpx） | **Vulkan（g++）** |
+|---|---|---|---|---|
+| BF16（1436 MB） | 3.8 | **11.2** | 10.8 | 9.0 |
+| Q4_K_M（494 MB） | 3.3 | 6.0 | 5.7 | **9.1** |
+
+这台机器能把两件事看得很清楚：
+
+- **BF16 下「编译器」比「核显」影响更大。** 同样的 CPU 代码用 `icpx` 编比 `g++` 快约 3 倍，
+  甚至比两条 GPU 路径都快——因为 batch=1 解码是**内存带宽受限**的，核显又和 i3-9100T 共用同一条
+  内存总线。换成有独立显存的卡（Arc、680M 这类 RDNA2）GPU 列的表现会好得多。
+- **量化权重上 Vulkan 明显胜出**，因为 Q4_K/Q5_K/Q6_K 的 GEMV 真跑在设备上，而 SYCL 后端没有
+  块量化 kernel，这些权重会退回 CPU（5.7 vs 9.1 tok/s）。这正是这个后端存在的意义。
+
+比较时请把编译器固定：`g++` CPU 3.8 → `g++` Vulkan 9.0 是 2.4 倍；SYCL 的 10.8 里有相当一部分
+是 `icpx` 的功劳，而不是 kernel 本身。
 
 #### Linux + AMD GPU (ROCm)
 

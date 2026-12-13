@@ -148,7 +148,7 @@ Device-side weight types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.
 
 | Environment variable | Effect |
 |----------------------|--------|
-| `SWLLM_VK_ARENA_MB`  | Arena size in MB (default 2048). A BF16 0.8B model needs ~2.5 GB, because the LM head is held as F32; quantized models need far less. On exhaustion the device pipeline reports it and falls back instead of producing noise. |
+| `SWLLM_VK_ARENA_MB`  | Arena size in MB (default 2048). Qwen3.5-0.8B uses ~890 MB for BF16 and ~600 MB for Q4_K_M, so the default is enough; raise it for bigger models. On exhaustion the device pipeline reports it and falls back instead of producing noise. |
 | `SWLLM_VK_DEVICE`    | Substring match against the device name to force a specific GPU (e.g. `llvmpipe` to exercise the backend with no GPU). |
 | `SWLLM_VK_NOSUB`     | `1` forces the shared-memory reduction path (used to isolate subgroup bugs). |
 | `SWLLM_VK_CACHE_DIR` | Directory for the persisted `VkPipelineCache`. |
@@ -161,18 +161,25 @@ Device-side weight types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.
 
 **Measured — Intel UHD 630 (CoffeeLake-S GT2) on an i3-9100T, 4 cores, 7.6 GB RAM, Mesa ANV (Vulkan 1.4.354), Qwen3.5-0.8B, `seed 42`, 96 tokens, median of 2 runs:**
 
-| weights | CPU (g++, OpenMP) | SYCL (icpx) | **Vulkan (g++)** |
-|---|---|---|---|
-| BF16 (1436 MB) | 3.5 tok/s | 9.1 tok/s | 8.1 tok/s |
-| Q4_K_M (494 MB) | 3.4 tok/s | 7.6 tok/s | **8.2 tok/s** |
+All columns rebuilt from one tree; generation speed in tok/s:
 
-Read this with two caveats. The SYCL column is built with `icpx`, whose CPU-side code runs
-~2x faster than the `g++` build on this box, so it is not a pure kernel-vs-kernel comparison.
-And on Q4_K_M the Vulkan build wins, because the SYCL backend has no block-quantized GEMV and
-falls back to the CPU for those tensors, while this backend runs Q4_K/Q5_K/Q6_K on the GPU.
-Batch-1 decode here is memory-bandwidth bound and the iGPU shares the RAM bus with the CPU,
-so an integrated GPU mostly helps by taking the GEMV off the cores — discrete GPUs (Arc, RDNA2)
-have dedicated VRAM and scale better.
+| weights | CPU (g++) | CPU (icpx, GPU unused) | SYCL (icpx) | **Vulkan (g++)** |
+|---|---|---|---|---|
+| BF16 (1436 MB) | 3.8 | **11.2** | 10.8 | 9.0 |
+| Q4_K_M (494 MB) | 3.3 | 6.0 | 5.7 | **9.1** |
+
+Two things this box makes visible:
+
+- **For BF16 the compiler matters more than the iGPU.** The same CPU code built with `icpx`
+  runs ~3x faster than with `g++` and beats both GPU paths, because batch-1 decode is
+  memory-bandwidth bound and the iGPU shares the i3-9100T's RAM bus. On hardware with
+  dedicated VRAM (Arc, RDNA2 such as a 680M) the GPU columns scale much better.
+- **Vulkan wins decisively on quantized weights**, because Q4_K/Q5_K/Q6_K GEMV runs on the
+  device while the SYCL backend has no block-quantized kernel and falls back to the CPU
+  (9.1 vs 5.7 tok/s). That case is largely why this backend exists.
+
+Compare builds with the compiler held fixed: `g++` CPU 3.8 → `g++` Vulkan 9.0 is 2.4x.
+SYCL's 10.8 includes an `icpx` effect, not just its kernels'.
 
 #### Build with ROCm (AMD GPU)
 

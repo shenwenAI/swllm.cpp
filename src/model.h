@@ -307,7 +307,7 @@ public:
 #endif
         };
         if (!ok_t(weights.output.type)) {
-            fprintf(stderr, "  SYCL device-resident forward: unsupported output "
+            fprintf(stderr, "  Device-resident forward: unsupported output "
                             "weight type %d, falling back\n", (int)weights.output.type);
             return false;
         }
@@ -319,7 +319,7 @@ public:
                                        &lw.w_ssm_out};
             for (int k = 0; k < 13; k++) {
                 if (ws[k]->valid() && !ok_t(ws[k]->type)) {
-                    fprintf(stderr, "  SYCL device-resident forward: unsupported "
+                    fprintf(stderr, "  Device-resident forward: unsupported "
                                     "weight type %d (layer %zu), falling back\n",
                             (int)ws[k]->type, li);
                     return false;
@@ -349,7 +349,7 @@ public:
             cw = config.linear_conv_kernel_dim;
             int n_kh = config.linear_num_key_heads > 0 ? config.linear_num_key_heads : n_vh;
             if (n_vh <= 0 || n_kh <= 0 || n_vh % n_kh) {
-                fprintf(stderr, "  SYCL device-resident forward: unsupported GDN "
+                fprintf(stderr, "  Device-resident forward: unsupported GDN "
                                 "v/k head ratio %d/%d, falling back\n", n_vh, n_kh);
                 return false;
             }
@@ -407,7 +407,7 @@ public:
             sy_free(syf.hb2); sy_free(syf.hb); sy_free(syf.v); sy_free(syf.k);
             sy_free(syf.qgate); sy_free(syf.q); sy_free(syf.xb2);
             sy_free(syf.xb); sy_free(syf.x);
-            fprintf(stderr, "  SYCL device-resident forward: out of device memory, "
+            fprintf(stderr, "  Device-resident forward: out of device memory, "
                             "falling back\n");
             return false;
         }
@@ -415,7 +415,7 @@ public:
         if (syf.gconv) sy_zero(syf.gconv, static_cast<size_t>(ls) * gconv_s * 4);
         sy_wait();
         syf.active = true;
-        fprintf(stderr, "  SYCL device-resident forward: active (%.0f MB on GPU)\n",
+        fprintf(stderr, "  Device-resident forward: active (%.0f MB on GPU)\n",
                 (static_cast<double>(sy_wq_bytes(weights.output, config.vocab_size, dim))
                  + (double)(syf.nfull ? MS * kvd * 2 * 4ull * syf.nfull : 0)
                  + (double)(syf.nlin ? (gdim_s + 0) * 4ull * syf.nlin : 0)
@@ -1289,7 +1289,17 @@ private:
         weights.output = load_tensor_raw("output.weight",
             static_cast<int64_t>(config.vocab_size) * dim, true);
 
-        // If output weights are not present, use token embeddings (weight tying)
+        // If output weights are not present, use token embeddings (weight tying).
+        // Reference the *raw* GGUF tensor in its native type rather than the F32
+        // dequantized copy: the LM head is the largest single per-token read, and
+        // for Qwen3.5-0.8B that is 1017 MB as F32 vs 508 MB (BF16 file) or 209 MB
+        // (Q6_K in a Q4_K_M file).  cpu_matmul_transposed_q and the CUDA/Vulkan
+        // device GEMVs all consume BF16/Q6_K directly, and the pointer stays valid
+        // because it aliases gguf's own buffer.
+        if (!weights.output.valid()) {
+            weights.output = load_tensor_raw("token_embd.weight",
+                static_cast<int64_t>(config.vocab_size) * dim, true);
+        }
         if (!weights.output.valid()) {
             weights.output = {weights.token_embd, GGML_TYPE_F32};
         }

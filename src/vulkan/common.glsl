@@ -53,6 +53,16 @@ uint ld8(uint byteOff) {
 int sd8(uint byteOff) {                 // sign-extended byte
     return int(bu.u[byteOff >> 2u] << ((3u - (byteOff & 3u)) * 8u)) >> 24;
 }
+// Unaligned 32-bit load.  Q6_K blocks are 210 bytes, so neither the row start nor
+// the per-block start is word aligned -- without this the kernel has to assemble
+// every value from single-byte reads.
+uint ldw(uint byteOff) {
+    uint wi = byteOff >> 2u;
+    uint w = bu.u[wi];
+    uint r = byteOff & 3u;
+    if (r == 0u) return w;
+    return (w >> (r * 8u)) | (bu.u[wi + 1u] << ((4u - r) * 8u));
+}
 uint ld16(uint byteOff) {
     uint w = bu.u[byteOff >> 2u];
     uint r = byteOff & 3u;

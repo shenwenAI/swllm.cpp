@@ -33,19 +33,26 @@ void main() {
     uint hoff = h * 32u + l0;
     uint hsh = p * 2u;
     uint sidx = h * 8u + l0 / 16u + 2u * p;
+    uint xw = (pc.off_1 >> 2u) + e0;
 
+    // This lane's 8 elements are 8 consecutive bytes in each of ql and qh, so two
+    // unaligned word loads replace sixteen byte loads (210-byte blocks are never
+    // reliably word aligned).
     float acc = 0.0;
     for (uint b = 0u; b < nb; b++) {
         uint blk = wrow + b * 210u;
         float d = f16tof(ld16(blk + 208u));
         float sc = float(sd8(blk + 192u + sidx));
-        uint xb = pc.off_1 + (b * 256u + e0) * 4u;
+        uint q0 = ldw(blk + qoff), q1 = ldw(blk + qoff + 4u);
+        uint v0 = ldw(blk + 128u + hoff), v1 = ldw(blk + 128u + hoff + 4u);
         for (uint i = 0u; i < 8u; i++) {
-            uint q = (ld8(blk + qoff + i) >> nsh) & 0xFu;
-            q |= ((ld8(blk + 128u + hoff + i) >> hsh) & 3u) << 4u;
+            uint qb = (i < 4u ? q0 : q1) >> ((i & 3u) * 8u);
+            uint hb = (i < 4u ? v0 : v1) >> ((i & 3u) * 8u);
+            uint q = (qb >> nsh) & 0xFu;
+            q |= ((hb >> hsh) & 3u) << 4u;
             // signed: q is 0..63 and the bias is -32, so this must not be
             // computed in uint (4294967264 would come out for q < 32)
-            acc += d * sc * float(int(q) - 32) * ldF(xb + i * 4u);
+            acc += d * sc * float(int(q) - 32) * bfa.f[xw + b * 256u + i];
         }
     }
 
