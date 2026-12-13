@@ -410,21 +410,44 @@ __global__ void gemv_q4_k_kernel(float* __restrict__ out, const float* __restric
     if (row >= N) return;
     const int nb = K / 256;
     const uint8_t* wrow = w + (size_t)row * nb * 144;
-    const int e0 = threadIdx.x * 8;
-    const int qoff = (e0 / 64) * 32 + (e0 % 32);
-    const int nsh = ((e0 % 64) < 32) ? 0 : 4;
+    // Lane L owns the 4 qs bytes at 32j + r, j = L/8, r = 4*(L%8). By the
+    // canonical packing those bytes hold element 64j+r+i in the low nibble and
+    // element 64j+32+r+i in the high nibble, so the 32 lanes of a warp cover all
+    // 128 qs bytes -- i.e. one whole 256-element block -- exactly once, and the
+    // load is a single coalesced 128B transaction.
+    //
+    // Both nibble-halves of a lane fall in one 32-element sub-block each (r < 32),
+    // so the scale/min pair is loop-invariant and is fetched once per block.
+    const int L = threadIdx.x;
+    const int j = L >> 3;
+    const int r = (L & 7) << 2;
+    const int e_lo = 64 * j + r;        // element index of this lane's low nibbles
+    const int qs_off = 16 + 32 * j + r; // 4-aligned: 144 % 16 == 0 and r % 4 == 0
+    const int sub_lo = 2 * j;
+    const int sub_hi = sub_lo + 1;
     float acc = 0.0f;
     for (int p = 0; p < nb; p++) {
         const uint8_t* blk = wrow + (size_t)p * 144;
-        const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
+        const float d  = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
         const float dm = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 2));
-        float d1, m1;
-        q4k_sc_min(blk + 4, e0 / 32, d, dm, d1, m1);
-        const uint8_t* qs = blk + 16 + qoff;
-        const float* xb = x + (size_t)p * 256 + e0;
-        #pragma unroll
-        for (int i = 0; i < 8; i++)
-            acc += (d1 * (float)((qs[i] >> nsh) & 0xF) - m1) * xb[i];
+        float d1, m1, d2, m2;
+        q4k_sc_min(blk + 4, sub_lo, d, dm, d1, m1);
+        q4k_sc_min(blk + 4, sub_hi, d, dm, d2, m2);
+        const unsigned qb = *reinterpret_cast<const unsigned*>(blk + qs_off);
+        const float4 xl = *reinterpret_cast<const float4*>(x + (size_t)p * 256 + e_lo);
+        const float4 xh = *reinterpret_cast<const float4*>(x + (size_t)p * 256 + e_lo + 32);
+        // Byte i of qb holds element 64j+r+i in its LOW nibble and element
+        // 64j+32+r+i in its HIGH nibble (canonical Q4_K pairs l with l+32, not
+        // l with l+1 as Q4_0 does), so the low nibbles sit at bit 8i and the
+        // high ones at bit 8i+4 -- not 4i / 4i+4.
+        acc += (d1 * (float)( qb        & 0xFu) - m1) * xl.x;
+        acc += (d1 * (float)((qb >>  8) & 0xFu) - m1) * xl.y;
+        acc += (d1 * (float)((qb >> 16) & 0xFu) - m1) * xl.z;
+        acc += (d1 * (float)((qb >> 24) & 0xFu) - m1) * xl.w;
+        acc += (d2 * (float)((qb >>  4) & 0xFu) - m2) * xh.x;
+        acc += (d2 * (float)((qb >> 12) & 0xFu) - m2) * xh.y;
+        acc += (d2 * (float)((qb >> 20) & 0xFu) - m2) * xh.z;
+        acc += (d2 * (float)((qb >> 28) & 0xFu) - m2) * xh.w;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
@@ -456,12 +479,19 @@ __global__ void gemv_q6_k_kernel(float* __restrict__ out, const float* __restric
         const uint8_t* blk = wrow + (size_t)p * 210;
         const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 208));
         const float sc = (float)reinterpret_cast<const int8_t*>(blk + 192)[sidx];
-        const float* xb = x + (size_t)p * 256 + e0;
+        // d*sc is constant across this lane's 8 elements; hoisting it removes one
+        // of the three multiplies per element, and fmaf collapses the rest.
+        // Byte loads stay: the 210-byte block stride is not a multiple of 4, so
+        // odd blocks would misalign any word load.
+        const float dsc = d * sc;
+        const float4 xa = *reinterpret_cast<const float4*>(x + (size_t)p * 256 + e0);
+        const float4 xb4 = *reinterpret_cast<const float4*>(x + (size_t)p * 256 + e0 + 4);
+        const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
         #pragma unroll
         for (int i = 0; i < 8; i++) {
             int q = (blk[qoff + i] >> nsh) & 0xF;
             q |= ((int)((blk[128 + hoff + i] >> hsh) & 3) << 4);
-            acc += d * sc * (float)(q - 32) * xb[i];
+            acc = fmaf(dsc * (float)(q - 32), xv[i], acc);
         }
     }
     #pragma unroll
