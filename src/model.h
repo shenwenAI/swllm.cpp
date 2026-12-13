@@ -378,11 +378,23 @@ public:
 
     inline int region_threads() const {
 #ifdef LLM_USE_OPENMP
-        // GPU backends: device calls serialize on a mutex, and spinning
-        // teams on small per-head loops cost more than they save.
+        // Device-resident forward: device calls serialize on a mutex, and
+        // spinning teams on small per-head loops cost more than they save.
         // CPU backend: GEMV/norm loops are bandwidth-bound; beyond ~16
         // threads OpenMP team overhead dominates on big (96-core) hosts.
-        if (compute.backend != Backend::CPU) return 1;
+        //
+        // Keyed on syf.active rather than the backend enum: with --gpu but a
+        // weight type the device pipeline does not implement (Q3_K, Q4_0, the
+        // IQ series, mixed-type UD-* files), init_sycl_forward bails and the
+        // scalar CPU forward runs instead. Testing the enum left that path
+        // single-threaded -- the worst of both worlds, and it made those cells
+        // look like a slow GPU rather than an unthreaded CPU fallback.
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
+        // syf only exists in GPU-enabled builds, and in a CPU-only build
+        // compute.backend can never be non-CPU, so guarding this out is
+        // behaviour-preserving there.
+        if (compute.backend != Backend::CPU && syf.active) return 1;
+#endif
         int t = omp_get_max_threads();
         return t > 16 ? 16 : (t > 1 ? t : 1);
 #else
