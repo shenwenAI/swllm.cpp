@@ -95,6 +95,7 @@ struct RunConfig {
     int context_len = 0;  // 0 = use model default
     bool use_gpu = false;
     int num_threads = 0;  // 0 = auto
+    bool ignore_eos = false;  // benchmark mode: generate exactly -n tokens
     SamplerConfig sampler;
     bool interactive = false;
     bool show_info = false;
@@ -144,6 +145,8 @@ static void print_usage(const char* prog) {
         "  -i, --interactive        Interactive chat mode\n"
         "  --no-chat-template       Disable automatic chat template\n"
         "  --no-thinking            Hide <think>...</think> blocks in output\n"
+        "  --ignore-eos             Keep generating past EOS (fixed-length benchmark;\n"
+        "                           same convention as llama.cpp's llama-bench)\n"
         "  --info                   Show model info and exit\n"
         "  -h, --help               Show this help\n"
         "\n"
@@ -196,6 +199,8 @@ static bool parse_args(int argc, char** argv, RunConfig& cfg) {
             cfg.use_gpu = false;
         } else if (arg == "--threads" && i + 1 < argc) {
             cfg.num_threads = atoi(argv[++i]);
+        } else if (arg == "--ignore-eos") {
+            cfg.ignore_eos = true;
         } else if (arg == "-i" || arg == "--interactive") {
             cfg.interactive = true;
         } else if (arg == "--no-chat-template") {
@@ -252,7 +257,8 @@ static void generate(Model& model, Sampler& sampler, const std::string& prompt,
                      bool use_chat_template = false,
                      bool no_thinking = false,
                      std::string* output_capture = nullptr,
-                     bool skip_bos = false) {
+                     bool skip_bos = false,
+                     bool ignore_eos = false) {
     // Optionally apply chat template
     std::string final_prompt = prompt;
     bool template_applied = false;
@@ -322,8 +328,11 @@ static void generate(Model& model, Sampler& sampler, const std::string& prompt,
         if (next_token < 0)
             next_token = sampler.sample(logits_ptr, model.config.vocab_size, recent_tokens, all_generated_tokens);
 
-        // Check for EOS
-        if (model.tokenizer.is_eos_token(next_token)) {
+        // Check for EOS. --ignore-eos keeps generating so that decode speed
+        // is measured over a fixed token count (matches llama-bench, which
+        // never stops early); an early EOS otherwise makes tok/s a function
+        // of when the model happens to want to stop.
+        if (!ignore_eos && model.tokenizer.is_eos_token(next_token)) {
             break;
         }
 
@@ -607,7 +616,8 @@ int main(int argc, char** argv) {
                         use_chat_template, cfg.no_thinking);
     } else {
         generate(model, sampler, cfg.prompt, cfg.max_tokens, cfg.system_prompt,
-                use_chat_template, cfg.no_thinking);
+                use_chat_template, cfg.no_thinking, nullptr, false,
+                cfg.ignore_eos);
     }
 
 #if defined(LLM_USE_SYCL) || defined(LLM_USE_VULKAN)
