@@ -686,6 +686,10 @@ void sy_free(void* p) { if (p) cudaFree(p); }
 void sy_zero(void* p, size_t bytes) { CUDA_SY_CHECK(cudaMemsetAsync(p, 0, bytes, g_stream)); }
 void sy_h2d(void* d, const void* s, size_t b) { CUDA_SY_CHECK(cudaMemcpyAsync(d, s, b, cudaMemcpyHostToDevice, g_stream)); }
 void sy_d2h(void* d, const void* s, size_t b) { CUDA_SY_CHECK(cudaMemcpyAsync(d, s, b, cudaMemcpyDeviceToHost, g_stream)); }
+// Device-to-device. grow_ctx needs this to migrate the KV cache; the host
+// memcpy it used instead dereferenced device pointers and segfaulted on the
+// first prompt longer than the initial context capacity.
+void sy_d2d(void* d, const void* s, size_t b) { CUDA_SY_CHECK(cudaMemcpyAsync(d, s, b, cudaMemcpyDeviceToDevice, g_stream)); }
 void sy_wait() { CUDA_SY_CHECK(cudaStreamSynchronize(g_stream)); }
 
 void* sy_weight(const void* host, size_t bytes) {

@@ -55,6 +55,7 @@ void  sy_free(void* p);
 void  sy_zero(void* p, size_t bytes);               // async memset
 void  sy_h2d(void* dst, const void* src, size_t bytes);   // async
 void  sy_d2h(void* dst, const void* src, size_t bytes);   // async
+void  sy_d2d(void* dst, const void* src, size_t bytes);   // async, device-device
 void  sy_wait();                                    // drain queue; throws on error
 void* sy_weight(const void* host, size_t bytes);    // lazily upload, cached by ptr
 

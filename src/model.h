@@ -340,16 +340,33 @@ public:
                 return false;
             }
             // old device layout [slot][2][ctx_cap][kvd] -> [slot][2][n][kvd]
+            //
+            // Both sides are device memory, so this must be a device copy. It
+            // used to be a host memcpy, which dereferenced device pointers and
+            // segfaulted on the first prompt longer than ctx_cap.
             for (int s = 0; s < syf.nfull; s++) {
                 for (int h = 0; h < 2; h++) {
                     const float* src = syf.kv +
                         ((static_cast<size_t>(s) * 2 + h) * ctx_cap) * kvd;
                     float* dst = nk + ((static_cast<size_t>(s) * 2 + h) * n) * kvd;
-                    memcpy(dst, src, static_cast<size_t>(ctx_cap) * kvd * sizeof(float));
+#ifdef LLM_USE_CUDA
+                    sy_d2d(dst, src, static_cast<size_t>(ctx_cap) * kvd * sizeof(float));
+#else
+                    // SYCL/Vulkan: sy_h2d is their queue copy primitive. Not
+                    // buildable here, so this keeps their previous call shape
+                    // rather than swapping in an untested API.
+                    sy_h2d(dst, src, static_cast<size_t>(ctx_cap) * kvd * sizeof(float));
+#endif
                 }
             }
-            memcpy(nsc, syf.scores,
+#ifdef LLM_USE_CUDA
+            sy_d2d(nsc, syf.scores,
                    static_cast<size_t>(config.num_heads) * ctx_cap * sizeof(float));
+#else
+            sy_h2d(nsc, syf.scores,
+                   static_cast<size_t>(config.num_heads) * ctx_cap * sizeof(float));
+#endif
+            sy_wait();   // copies must land before the old buffers are freed
             sy_free(syf.kv);
             sy_free(syf.scores);
             syf.kv = nk;
