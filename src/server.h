@@ -1815,6 +1815,7 @@ static std::string server_generate(Model& model, Sampler& sampler,
                                    int* out_gen_tokens    = nullptr,
                                    bool* out_eos = nullptr) {
     model.kv_cache.clear();
+    model.context_full = false;   // a previous over-long request latched the flag
 
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
     if (out_prompt_tokens) *out_prompt_tokens = static_cast<int>(tokens.size());
@@ -1823,8 +1824,11 @@ static std::string server_generate(Model& model, Sampler& sampler,
     model.reserve_ctx(static_cast<int>(tokens.size()) + max_tokens + 8);
 
     // Prefill
+    // Prefill: skip the LM head except for the last position (it is the largest
+    // weight stream in the model and only the last position's logits are read).
     for (int i = 0; i < static_cast<int>(tokens.size()); i++) {
-        if (!model.forward(tokens[i], i)) break;   // context exhausted
+        model.forward(tokens[i], i, i + 1 == static_cast<int>(tokens.size()));
+        if (model.context_full) break;
     }
 
     std::string output;
@@ -1865,13 +1869,16 @@ static void server_generate_stream(
     int* out_prompt_tokens = nullptr, int* out_gen_tokens = nullptr)
 {
     model.kv_cache.clear();
+    model.context_full = false;   // a previous over-long request latched the flag
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
     if (out_prompt_tokens) *out_prompt_tokens = static_cast<int>(tokens.size());
     // Grow the position-strided caches to this request's length rather than having
     // paid for the model's full context window at load time.
     model.reserve_ctx(static_cast<int>(tokens.size()) + max_tokens + 8);
-    for (int i = 0; i < static_cast<int>(tokens.size()); i++)
-        if (!model.forward(tokens[i], i)) break;   // context exhausted
+    for (int i = 0; i < static_cast<int>(tokens.size()); i++) {
+        model.forward(tokens[i], i, i + 1 == static_cast<int>(tokens.size()));
+        if (model.context_full) break;
+    }
 
     int pos = static_cast<int>(tokens.size());
     std::vector<int> recent;

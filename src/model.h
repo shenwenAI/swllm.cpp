@@ -247,6 +247,13 @@ public:
     // side syf.kv and syf.scores.
     int ctx_cap = 0;
     static const int CTX_INIT_CAP = 512;      // grown on demand; also the floor
+
+    // Set when a forward could not be run because the sequence reached the
+    // model's context limit. Callers check this to end a run cleanly. It is a
+    // flag rather than a nullptr return because forward() also returns null for a
+    // deliberate "compute the state, skip the LM head" prefill call -- conflating
+    // those two made the prefill loop stop after the first token.
+    bool context_full = false;
     std::vector<float> hb;      // [intermediate_size]
     std::vector<float> hb2;     // [intermediate_size]
     std::vector<float> logits;  // [vocab_size]
@@ -555,7 +562,7 @@ public:
     }
     float* dnorm(float* p, int n) { return static_cast<float*>(sy_weight(p, (size_t)n * 4)); }
 
-    float* forward_sycl(int token, int pos) {
+    float* forward_sycl(int token, int pos, bool need_logits) {
         const int dim = config.hidden_size, hd = config.head_dim;
         const int nh = config.num_heads, nkv = config.num_kv_heads;
         const int kv_mul = nh / nkv;
@@ -669,6 +676,14 @@ public:
                     lw.w_down.type, dim, config.intermediate_size);
             sy_add(syf.x, syf.x, syf.xb, dim);
         }
+        // The LM head is the single largest matmul in the model (for a tied
+        // Qwen3.5-0.8B it is 508 MB of BF16 / 209 MB of Q6_K per call), and during
+        // prefill only the LAST position's logits are ever read. Skipping it for
+        // the other positions removes most of the prompt-processing traffic.
+        if (!need_logits) {
+            sy_wait();
+            return nullptr;
+        }
         sy_rmsnorm(syf.x, syf.x, dnorm(weights.output_norm, dim), 1, dim, eps);
         sy_gemv(syf.logits, syf.x, dqw(weights.output, V, dim),
                 weights.output.type, V, dim);
@@ -718,6 +733,7 @@ public:
 
     // Clear all recurrent state (KV cache + linear attention states)
     void clear_state() {
+        context_full = false;   // a new conversation may run again
         kv_cache.clear();
         for (auto& s : linear_states) s.clear();
 #if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
@@ -779,18 +795,19 @@ public:
     // Returns nullptr when the context is exhausted: pos used to be unbounded
     // against the allocated cache, so running past it wrote out of bounds rather
     // than failing.  Callers must handle nullptr by stopping the run.
-    float* forward(int token, int pos) {
+    // need_logits=false computes and caches the state for this position but skips
+    // the LM head; use it for every prefill token except the last.
+    float* forward(int token, int pos, bool need_logits = true) {
         if (pos >= ctx_cap && !grow_ctx(pos + 1)) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            if (!context_full) {
                 fprintf(stderr, "\nContext exhausted at position %d (model limit %d); stopping.\n",
                         pos, config.max_seq_len);
             }
+            context_full = true;
             return nullptr;
         }
 #if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
-        if (syf.active) return forward_sycl(token, pos);
+        if (syf.active) return forward_sycl(token, pos, need_logits);
 #endif
         int dim = config.hidden_size;
         int kv_dim = config.kv_dim;
@@ -1108,6 +1125,8 @@ public:
             // Residual connection
             compute.add(x.data(), x.data(), xb.data(), dim);
         }
+
+        if (!need_logits) return nullptr;   // see the note in forward_sycl
 
         // Final norm
         compute.rmsnorm(x.data(), x.data(), weights.output_norm, dim,

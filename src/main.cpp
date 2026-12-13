@@ -290,9 +290,12 @@ static void generate(Model& model, Sampler& sampler, const std::string& prompt,
     // positions; the model limit is still respected, it just is not pre-paid.
     model.reserve_ctx(prompt_tokens + max_tokens + 8);
 
-    // Process prompt tokens (prefill)
+    // Process prompt tokens (prefill). Only the last position's logits are ever
+    // read, so skip the LM head for the rest -- that matmul is the largest single
+    // weight stream in the model (see Model::forward's need_logits).
     for (int i = 0; i < prompt_tokens; i++) {
-        if (!model.forward(tokens[i], i)) break;      // context exhausted
+        model.forward(tokens[i], i, i + 1 == prompt_tokens);
+        if (model.context_full) break;
     }
 
     auto prefill_end = std::chrono::high_resolution_clock::now();
