@@ -1229,8 +1229,11 @@ private:
         config.kv_dim = config.head_dim * config.num_kv_heads;
 
         // Use neox-style (halved) RoPE for Qwen and certain other models
+        // See the HF-path comment for what rope_neox actually means here (HF
+        // rotate_half, not GPT-NeoX's interleaved rotary) and why a missing
+        // architecture name fails silently as subtly wrong text.
         if (arch == "qwen2" || arch == "qwen3" || arch == "qwen2moe" ||
-            arch == "qwen35" || arch == "qwen35moe" ||
+            arch == "qwen35" || arch == "qwen35moe" || arch == "shenwen1" ||
             arch == "starcoder2" || arch == "phi3" || arch == "phi2" ||
             arch == "gpt_neox" || arch == "stablelm" || arch == "codeshell") {
             config.rope_neox = true;
@@ -1816,10 +1819,23 @@ private:
         config.moe_intermediate_size = hf_config.moe_intermediate_size;
         config.shared_expert_intermediate_size = hf_config.shared_expert_intermediate_size;
 
-        // Set RoPE style for specific model families
+        // Set RoPE style for specific model families.
+        //
+        // NAMING TRAP: `rope_neox` here means the *half-split* pairing -- element j
+        // rotates with element j+rotary_dim/2 -- which is what HF calls
+        // `rotate_half` (Llama/Qwen/Mistral and nearly every current decoder).
+        // The interleaved (i, i+1) pairing is what HF calls `rotary`, and it is what
+        // GPT-NeoX itself uses. So the flag name is backwards relative to HF
+        // vocabulary; adding a new Qwen-derived architecture to the WRONG list
+        // produces plausible-looking but subtly wrong text rather than an error.
+        //
+        // Anything that copies the Qwen2 attention block (including custom
+        // checkpoints that rename model_type) must be listed here: `shenwen1` was
+        // missing and got interleaved RoPE while its modeling_*.py uses
+        // rotate_half -- verified against the reference implementation 2026-12-13.
         std::string arch = config.architecture;
         if (arch == "qwen2" || arch == "qwen3" || arch == "qwen2moe" ||
-            arch == "qwen35" || arch == "qwen35moe") {
+            arch == "qwen35" || arch == "qwen35moe" || arch == "shenwen1") {
             config.rope_neox = true;
         }
         // GPT-NeoX, StableLM, Phi-2, StarCoder2 also use NeoX-style interleaved RoPE
