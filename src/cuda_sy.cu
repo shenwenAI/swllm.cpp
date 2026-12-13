@@ -179,6 +179,27 @@ __global__ void rope_kernel(float* q, float* k, int hq, int hk, int head_dim,
     r[i + half] = x1 * c + x0 * s;
 }
 
+// Interleaved pairing: element i rotates with element i+1 and both read freqs[i/2].
+// This is cpu_rope_apply's convention; rope_kernel above is cpu_rope_neox_apply's
+// (element i with i+rot/2, freqs[i]). Getting the two mixed up yields plausible
+// text that is subtly wrong, so the choice is made once per model, not per call.
+__global__ void rope_kernel_ilv(float* q, float* k, int hq, int hk, int head_dim,
+                                int half, const int* prm, const float* freqs) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = (hq + hk) * half;
+    if (idx >= total) return;
+    const int pos = prm[0];
+    float* base; int head, i;
+    if (idx < hq * half) { base = q; head = idx / half; i = idx % half; }
+    else { base = k; int o = idx - hq * half; head = o / half; i = o % half; }
+    float* r = base + (size_t)head * head_dim;
+    float ang = (float)pos * freqs[i];
+    float c, s; sincosf(ang, &s, &c);
+    float x0 = r[2 * i], x1 = r[2 * i + 1];
+    r[2 * i]     = x0 * c - x1 * s;
+    r[2 * i + 1] = x0 * s + x1 * c;
+}
+
 __global__ void attn_scores_kernel(float* scores, const float* q, const float* kv_k,
                                    int nheads, int kv_mul, int head_dim, int kv_dim,
                                    const int* prm, float scale) {
@@ -607,6 +628,12 @@ static int* g_h_params = nullptr;        // pinned host mirror of the above
 static float* g_h_emb = nullptr;         // pinned staging for the embedding row
 static size_t g_h_emb_cap = 0;
 static int g_tcap = 0;                   // grid bound for T-dependent kernels
+// RoPE pairing style for the model currently loaded. Set once from
+// init_sycl_forward; both pairings are implemented below so the style is no
+// longer a reason to refuse the device pipeline.
+static bool g_rope_neox = true;
+
+void sy_set_rope_style(bool neox) { g_rope_neox = neox; }
 
 static void sy_ensure_stream() {
     if (!g_stream) cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking);
@@ -798,8 +825,12 @@ void sy_rope(void* q, void* k, int nq, int nk, int head_dim, int rot,
     const int half = rot / 2;
     int total = (nq + nk) / head_dim * half;
     (void)pos;   // kept in the signature for the non-CUDA backends
-    rope_kernel<<<(total + 255) / 256, 256, 0, g_stream>>>((float*)q, (float*)k,
-        nq / head_dim, nk / head_dim, head_dim, half, g_d_params, freqs);
+    if (g_rope_neox)
+        rope_kernel<<<(total + 255) / 256, 256, 0, g_stream>>>((float*)q, (float*)k,
+            nq / head_dim, nk / head_dim, head_dim, half, g_d_params, freqs);
+    else
+        rope_kernel_ilv<<<(total + 255) / 256, 256, 0, g_stream>>>((float*)q, (float*)k,
+            nq / head_dim, nk / head_dim, head_dim, half, g_d_params, freqs);
 }
 void sy_attn_scores(void* scores, const float* q, const float* kv_k, int nheads,
                     int kv_mul, int head_dim, int kv_dim, int T, float scale) {

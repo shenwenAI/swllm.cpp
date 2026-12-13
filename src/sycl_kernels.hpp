@@ -74,6 +74,7 @@ void sy_gemv(void* out, const float* x, const void* w, int ggml_type, int N, int
 void  sy_stage_params(int pos, int T);   // write the pinned mirror only
 void  sy_push_params();                  // enqueue its H2D (capturable)
 void  sy_set_graph_tcap(int maxT);       // grid bound for T-dependent kernels
+void  sy_set_rope_style(bool neox);      // half-split vs interleaved pairing
 void  sy_stage_emb(const void* src, size_t bytes);
 void  sy_push_emb(void* dst, size_t bytes);
 void  sy_kv_write(void* kv, const float* k, const float* v, int slot, long MS, int kvd);

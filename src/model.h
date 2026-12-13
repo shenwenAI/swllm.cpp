@@ -467,9 +467,22 @@ public:
         const int dim = config.hidden_size, hd = config.head_dim;
         const int nh = config.num_heads;
         (void)0;  // nkv is only used by forward_sycl, not by this eligibility check
-        // Gate the device pipeline on things it actually implements:
-        // neox-style rope (Qwen family), non-MoE, float-ish weight types.
+        // Gate the device pipeline only on what it genuinely cannot do. Both RoPE
+        // pairings are implemented on the device now, so rope style is no longer a
+        // reason to refuse -- previously this turned `rope_neox` into an implicit
+        // architecture whitelist and every llama/gemma/mistral GGUF ran the CPU
+        // forward under --gpu. MoE stays excluded: no backend has an MoE forward.
+#ifdef LLM_USE_CUDA
+        // CUDA implements both pairings, so only the genuinely unsupported cases
+        // are refused here.
+        if (config.is_moe || hd <= 0) return false;
+        sy_set_rope_style(config.rope_neox);
+#else
+        // SYCL and Vulkan still implement only the half-split pairing and cannot
+        // be compiled on this machine, so they keep the previous conservative
+        // gate rather than admitting models their rope kernel would corrupt.
         if (!config.rope_neox || config.is_moe || hd <= 0) return false;
+#endif
         auto ok_t = [](GGMLType t) {
             // F32/F16/BF16 everywhere; K-quant GEMV kernels exist on CUDA/Vulkan.
             if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16)
