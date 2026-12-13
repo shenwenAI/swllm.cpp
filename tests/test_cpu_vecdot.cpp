@@ -79,11 +79,18 @@ static int run_case(const Case& c, int N, int K, double tol) {
         want[i] = static_cast<float>(acc);
     }
 
+    // Judge error against the L1 norm of the summed terms, not against the
+    // (possibly near-zero) result: a row whose terms cancel leaves a relative
+    // error that is pure float32 rounding noise and says nothing about the
+    // kernel. Both paths use the same terms, so this is a fair denominator.
     int bad = 0;
     double worst = 0.0;
     int worst_i = -1;
     for (int i = 0; i < N; i++) {
-        double denom = std::fabs(want[i]) > 1e-6 ? std::fabs(want[i]) : 1e-6;
+        double l1 = 0.0;
+        const float* row = &deq[static_cast<size_t>(i) * K];
+        for (int k = 0; k < K; k++) l1 += std::fabs(static_cast<double>(row[k]) * x[k]);
+        double denom = l1 > 1e-12 ? l1 : 1e-12;
         double rel = std::fabs(got[i] - want[i]) / denom;
         if (rel > worst) { worst = rel; worst_i = i; }
         if (rel > tol) bad++;

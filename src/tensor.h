@@ -604,14 +604,34 @@ inline void cpu_matmul_transposed(float* out, const float* x, const float* w, in
     #pragma omp parallel for
     #endif
     for (int i = 0; i < N; i++) {
+        const float* row = w + static_cast<size_t>(i) * K;
         float sum = 0.0f;
-        const float* row = w + i * K;
-        for (int k = 0; k < K; k++) {
-            sum += x[k] * row[k];
+#ifdef SWLLM_AVX2
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+        int k = 0;
+        for (; k + 32 <= K; k += 32) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + k),      _mm256_loadu_ps(x + k), a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + k + 8),  _mm256_loadu_ps(x + k + 8), a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(row + k + 16), _mm256_loadu_ps(x + k + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(row + k + 24), _mm256_loadu_ps(x + k + 24), a3);
         }
+        sum = sw_hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                       _mm256_add_ps(a2, a3)));
+        for (; k < K; k++) sum += row[k] * x[k];
+#else
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        int k = 0;
+        for (; k + 4 <= K; k += 4) {
+            s0 += row[k] * x[k];         s1 += row[k + 1] * x[k + 1];
+            s2 += row[k + 2] * x[k + 2]; s3 += row[k + 3] * x[k + 3];
+        }
+        for (; k < K; k++) s0 += row[k] * x[k];
+        sum = (s0 + s1) + (s2 + s3);
+#endif
         out[i] = sum;
     }
 }
+
 
 // Fused Q8_0 dequantize + transposed matmul: out[N] = x[K] · W[N×K]
 // W is in Q8_0 format: for every 32-element block, 2 bytes f16 scale then 32
@@ -636,21 +656,45 @@ inline void cpu_matmul_transposed_q8_0(float* out, const float* x,
         for (int b = 0; b < blocks_per_row; b++) {
             uint16_t scale_h;
             memcpy(&scale_h, row, 2);
-            float scale = fp16_to_fp32(scale_h);
+            const float scale = fp16_to_fp32(scale_h);
             const int8_t* vals = reinterpret_cast<const int8_t*>(row + 2);
-            const float* xb = x + b * 32;
-            // Accumulate the unscaled block dot product first, then apply
-            // the block scale once — reduces multiplications from 64 to 33.
-            float block_sum = 0.0f;
-            for (int j = 0; j < 32; j++) {
-                block_sum += xb[j] * static_cast<float>(vals[j]);
+            const float* xb = x + static_cast<size_t>(b) * 32;
+            // Unscaled block dot first, scale applied once: 33 multiplies per
+            // block instead of 64.
+            float block_sum;
+#ifdef SWLLM_AVX2
+            __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                     _mm_loadl_epi64((const __m128i*)(vals)))),
+                     _mm256_loadu_ps(xb), a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                     _mm_loadl_epi64((const __m128i*)(vals + 8)))),
+                     _mm256_loadu_ps(xb + 8), a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                     _mm_loadl_epi64((const __m128i*)(vals + 16)))),
+                     _mm256_loadu_ps(xb + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                     _mm_loadl_epi64((const __m128i*)(vals + 24)))),
+                     _mm256_loadu_ps(xb + 24), a3);
+            block_sum = sw_hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                                 _mm256_add_ps(a2, a3)));
+#else
+            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            for (int j = 0; j < 32; j += 4) {
+                s0 += xb[j]     * static_cast<float>(vals[j]);
+                s1 += xb[j + 1] * static_cast<float>(vals[j + 1]);
+                s2 += xb[j + 2] * static_cast<float>(vals[j + 2]);
+                s3 += xb[j + 3] * static_cast<float>(vals[j + 3]);
             }
+            block_sum = (s0 + s1) + (s2 + s3);
+#endif
             sum += block_sum * scale;
             row += bytes_per_block;
         }
         out[i] = sum;
     }
 }
+
 
 // Fused Q4_0 dequantize + transposed matmul: out[N] = x[K] · W[N×K]
 // W is in Q4_0 format: for every 32-element block, 2 bytes f16 scale then 16
@@ -744,14 +788,40 @@ inline void cpu_matmul_transposed_f16(float* out, const float* x,
     #pragma omp parallel for
     #endif
     for (int i = 0; i < N; i++) {
-        float sum = 0.0f;
         const uint16_t* row = wptr + static_cast<size_t>(i) * K;
-        for (int k = 0; k < K; k++) {
-            sum += x[k] * fp16_to_fp32(row[k]);
+        float sum = 0.0f;
+#if defined(SWLLM_AVX2) && defined(__F16C__)
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+        int k = 0;
+        for (; k + 32 <= K; k += 32) {
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + k))),
+                                 _mm256_loadu_ps(x + k), a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + k + 8))),
+                                 _mm256_loadu_ps(x + k + 8), a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + k + 16))),
+                                 _mm256_loadu_ps(x + k + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + k + 24))),
+                                 _mm256_loadu_ps(x + k + 24), a3);
         }
+        sum = sw_hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                       _mm256_add_ps(a2, a3)));
+        for (; k < K; k++) sum += fp16_to_fp32(row[k]) * x[k];
+#else
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        int k = 0;
+        for (; k + 4 <= K; k += 4) {
+            s0 += fp16_to_fp32(row[k])     * x[k];
+            s1 += fp16_to_fp32(row[k + 1]) * x[k + 1];
+            s2 += fp16_to_fp32(row[k + 2]) * x[k + 2];
+            s3 += fp16_to_fp32(row[k + 3]) * x[k + 3];
+        }
+        for (; k < K; k++) s0 += fp16_to_fp32(row[k]) * x[k];
+        sum = (s0 + s1) + (s2 + s3);
+#endif
         out[i] = sum;
     }
 }
+
 
 // Fused BF16 dequantize + transposed matmul: out[N] = x[K] · W[N×K]
 // W is stored as 2 bytes per element in BFloat16 format (no block structure).
@@ -765,14 +835,46 @@ inline void cpu_matmul_transposed_bf16(float* out, const float* x,
     #pragma omp parallel for
     #endif
     for (int i = 0; i < N; i++) {
-        float sum = 0.0f;
         const uint16_t* row = wptr + static_cast<size_t>(i) * K;
-        for (int k = 0; k < K; k++) {
-            sum += x[k] * bf16_to_fp32(row[k]);
+        float sum = 0.0f;
+#ifdef SWLLM_AVX2
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+        int k = 0;
+        for (; k + 32 <= K; k += 32) {
+            // bf16 -> f32 is a 16-bit left shift of the zero-extended half.
+            a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(row + k))), 16)),
+                     _mm256_loadu_ps(x + k), a0);
+            a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(row + k + 8))), 16)),
+                     _mm256_loadu_ps(x + k + 8), a1);
+            a2 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(row + k + 16))), 16)),
+                     _mm256_loadu_ps(x + k + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(row + k + 24))), 16)),
+                     _mm256_loadu_ps(x + k + 24), a3);
         }
+        sum = sw_hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                       _mm256_add_ps(a2, a3)));
+        for (; k < K; k++)
+            sum += bf16_to_fp32(row[k]) * x[k];
+#else
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        int k = 0;
+        for (; k + 4 <= K; k += 4) {
+            s0 += bf16_to_fp32(row[k])     * x[k];
+            s1 += bf16_to_fp32(row[k + 1]) * x[k + 1];
+            s2 += bf16_to_fp32(row[k + 2]) * x[k + 2];
+            s3 += bf16_to_fp32(row[k + 3]) * x[k + 3];
+        }
+        for (; k < K; k++) s0 += bf16_to_fp32(row[k]) * x[k];
+        sum = (s0 + s1) + (s2 + s3);
+#endif
         out[i] = sum;
     }
 }
+
 
 // Fused FP8 E4M3FN dequantize + transposed matmul: out[N] = x[K] · W[N×K]
 // W is stored as 1 byte per element in FP8 E4M3FN format (no block structure).
