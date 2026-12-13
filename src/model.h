@@ -126,6 +126,28 @@ struct KVCache {
         value_cache.resize(static_cast<size_t>(layers) * seq_len * dim, 0.0f);
     }
 
+    // Grow capacity while preserving stored rows.  The layout is
+    // [layer][pos][kv_dim], so each layer's row block moves to a new stride and
+    // has to be copied block-wise (one memcpy per layer, not per row).
+    void grow(int new_seq_len) {
+        if (new_seq_len <= max_seq_len || kv_dim <= 0) return;
+        size_t rows = static_cast<size_t>(new_seq_len) * kv_dim;
+        std::vector<float> nk(rows * num_layers, 0.0f);
+        std::vector<float> nv(rows * num_layers, 0.0f);
+        size_t old_bytes = static_cast<size_t>(max_seq_len) * kv_dim * sizeof(float);
+        for (int l = 0; l < num_layers; l++) {
+            memcpy(nk.data() + static_cast<size_t>(l) * rows,
+                   key_cache.data() + static_cast<size_t>(l) * max_seq_len * kv_dim,
+                   old_bytes);
+            memcpy(nv.data() + static_cast<size_t>(l) * rows,
+                   value_cache.data() + static_cast<size_t>(l) * max_seq_len * kv_dim,
+                   old_bytes);
+        }
+        key_cache.swap(nk);
+        value_cache.swap(nv);
+        max_seq_len = new_seq_len;
+    }
+
     float* key(int layer, int pos) {
         return key_cache.data() + (static_cast<size_t>(layer) * max_seq_len + pos) * kv_dim;
     }
@@ -210,7 +232,28 @@ public:
     std::vector<float> qgate;   // [num_heads * head_dim] Qwen3.5 attn output gate
     std::vector<float> k;       // [num_kv_heads * head_dim]
     std::vector<float> v;       // [num_kv_heads * head_dim]
-    std::vector<float> att;     // [num_heads, max_seq_len]
+    std::vector<float> att;     // [num_heads, ctx_cap]
+
+    // Allocated sequence capacity, separate from config.max_seq_len which is the
+    // model's *logical* context ceiling (16384 by default).  Sizing everything to
+    // the ceiling cost ~1.6 GB of fp32 KV plus the device mirror up front, for a
+    // chat that uses 60 positions.  Capacity starts small and grows when a run
+    // declares how long it will be (reserve_ctx) or when forward() is about to
+    // write past the end (which also makes an over-long session stop cleanly
+    // instead of writing out of bounds -- pos was never bounded before).
+    //
+    // INVARIANT: every structure that uses a position as a stride must read
+    // ctx_cap, never config.max_seq_len: KVCache (host), att, and on the device
+    // side syf.kv and syf.scores.
+    int ctx_cap = 0;
+    static const int CTX_INIT_CAP = 512;      // grown on demand; also the floor
+
+    // Set when a forward could not be run because the sequence reached the
+    // model's context limit. Callers check this to end a run cleanly. It is a
+    // flag rather than a nullptr return because forward() also returns null for a
+    // deliberate "compute the state, skip the LM head" prefill call -- conflating
+    // those two made the prefill loop stop after the first token.
+    bool context_full = false;
     std::vector<float> hb;      // [intermediate_size]
     std::vector<float> hb2;     // [intermediate_size]
     std::vector<float> logits;  // [vocab_size]
@@ -251,6 +294,73 @@ public:
         dequantize(raw, emb_scratch.data(), dim, e.type);
         return emb_scratch.data();
     }
+
+    // ctx_cap = allocated capacity; see the member comment.
+    void init_ctx_cap() {
+        ctx_cap = config.max_seq_len < CTX_INIT_CAP ? config.max_seq_len : CTX_INIT_CAP;
+        if (ctx_cap < 1) ctx_cap = 1;
+    }
+
+    // Make room for `seq_len` positions by moving the position-strided buffers.
+    // Must be called between tokens -- it reallocates exactly what a position
+    // indexes into.  New buffers are allocated before any old one is freed, so
+    // running out of memory leaves the previous (smaller but self-consistent)
+    // stride in place instead of mixing two layouts.
+    bool grow_ctx(int seq_len) {
+        if (seq_len <= ctx_cap) return true;
+        if (seq_len > config.max_seq_len) return false;    // past the model itself
+        // Grow geometrically.  Growing to exactly seq_len reallocated and copied
+        // the whole cache on *every* token once the limit was hit (O(n^2) and a log
+        // line per token -- caught by the 700-token regression run).
+        int n = ctx_cap * 2;
+        if (n < seq_len) n = seq_len;
+        if (n > config.max_seq_len) n = config.max_seq_len;
+
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
+        if (syf.active) {
+            const int kvd = config.kv_dim;
+            sy_wait();                          // nothing may be in flight
+            float* nk = nullptr;
+            float* nsc = nullptr;
+            if (syf.nfull > 0)
+                nk = static_cast<float*>(sy_alloc(
+                    static_cast<size_t>(syf.nfull) * 2 * n * kvd * 4));
+            nsc = static_cast<float*>(sy_alloc(
+                static_cast<size_t>(config.num_heads) * n * 4));
+            if ((syf.nfull > 0 && !nk) || !nsc) {
+                if (nk) sy_free(nk);
+                if (nsc) sy_free(nsc);
+                fprintf(stderr, "  Context growth skipped: no device memory left\n");
+                return false;
+            }
+            // old device layout [slot][2][ctx_cap][kvd] -> [slot][2][n][kvd]
+            for (int s = 0; s < syf.nfull; s++) {
+                for (int h = 0; h < 2; h++) {
+                    const float* src = syf.kv +
+                        ((static_cast<size_t>(s) * 2 + h) * ctx_cap) * kvd;
+                    float* dst = nk + ((static_cast<size_t>(s) * 2 + h) * n) * kvd;
+                    memcpy(dst, src, static_cast<size_t>(ctx_cap) * kvd * sizeof(float));
+                }
+            }
+            memcpy(nsc, syf.scores,
+                   static_cast<size_t>(config.num_heads) * ctx_cap * sizeof(float));
+            sy_free(syf.kv);
+            sy_free(syf.scores);
+            syf.kv = nk;
+            syf.scores = nsc;
+        }
+#endif
+        kv_cache.grow(n);
+        att.resize(static_cast<size_t>(config.num_heads) * n);
+        const int old = ctx_cap;
+        ctx_cap = n;
+        fprintf(stderr, "  Context capacity: %d -> %d positions\n", old, n);
+        return true;
+    }
+
+    // Size the caches for a known workload (prompt + generation length) so a
+    // short run never allocates the model's whole context window.
+    bool reserve_ctx(int seq_len) { return grow_ctx(seq_len); }
 
     // Debug aid (SWLLM_DEBUG_VEC=1): fingerprint a vector so the CPU and device
     // forwards of the same token can be diffed without dumping megabytes.
@@ -315,7 +425,8 @@ public:
             return false;
         if (!sycl_backend_init()) return false;
         const int dim = config.hidden_size, hd = config.head_dim;
-        const int nh = config.num_heads, nkv = config.num_kv_heads;
+        const int nh = config.num_heads;
+        (void)0;  // nkv is only used by forward_sycl, not by this eligibility check
         // Gate the device pipeline on things it actually implements:
         // neox-style rope (Qwen family), non-MoE, float-ish weight types.
         if (!config.rope_neox || config.is_moe || hd <= 0) return false;
@@ -351,7 +462,7 @@ public:
         }
         const size_t nqb = static_cast<size_t>(nh) * hd;          // query rows
         const size_t kvd = static_cast<size_t>(config.kv_dim);
-        const size_t MS = static_cast<size_t>(config.max_seq_len);
+        const size_t MS = static_cast<size_t>(ctx_cap);   // allocated stride, not the model ceiling
         // slot maps
         syf.full_slot.assign(config.num_layers, -1);
         syf.lin_slot.assign(config.num_layers, -1);
@@ -451,12 +562,12 @@ public:
     }
     float* dnorm(float* p, int n) { return static_cast<float*>(sy_weight(p, (size_t)n * 4)); }
 
-    float* forward_sycl(int token, int pos) {
+    float* forward_sycl(int token, int pos, bool need_logits) {
         const int dim = config.hidden_size, hd = config.head_dim;
         const int nh = config.num_heads, nkv = config.num_kv_heads;
         const int kv_mul = nh / nkv;
         const int nq = nh * hd, kvd = config.kv_dim;
-        const int MS = config.max_seq_len, V = config.vocab_size;
+        const int MS = ctx_cap, V = config.vocab_size;
         const float eps = config.rms_norm_eps;
         const float attn_scale = 1.0f / sqrtf(static_cast<float>(hd));
         // int dims for GDN (fixed per model)
@@ -565,6 +676,14 @@ public:
                     lw.w_down.type, dim, config.intermediate_size);
             sy_add(syf.x, syf.x, syf.xb, dim);
         }
+        // The LM head is the single largest matmul in the model (for a tied
+        // Qwen3.5-0.8B it is 508 MB of BF16 / 209 MB of Q6_K per call), and during
+        // prefill only the LAST position's logits are ever read. Skipping it for
+        // the other positions removes most of the prompt-processing traffic.
+        if (!need_logits) {
+            sy_wait();
+            return nullptr;
+        }
         sy_rmsnorm(syf.x, syf.x, dnorm(weights.output_norm, dim), 1, dim, eps);
         sy_gemv(syf.logits, syf.x, dqw(weights.output, V, dim),
                 weights.output.type, V, dim);
@@ -614,6 +733,7 @@ public:
 
     // Clear all recurrent state (KV cache + linear attention states)
     void clear_state() {
+        context_full = false;   // a new conversation may run again
         kv_cache.clear();
         for (auto& s : linear_states) s.clear();
 #if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
@@ -671,10 +791,23 @@ public:
         return true;
     }
 
-    // Run forward pass for a single token at position pos
-    float* forward(int token, int pos) {
+    // Run forward pass for a single token at position pos.
+    // Returns nullptr when the context is exhausted: pos used to be unbounded
+    // against the allocated cache, so running past it wrote out of bounds rather
+    // than failing.  Callers must handle nullptr by stopping the run.
+    // need_logits=false computes and caches the state for this position but skips
+    // the LM head; use it for every prefill token except the last.
+    float* forward(int token, int pos, bool need_logits = true) {
+        if (pos >= ctx_cap && !grow_ctx(pos + 1)) {
+            if (!context_full) {
+                fprintf(stderr, "\nContext exhausted at position %d (model limit %d); stopping.\n",
+                        pos, config.max_seq_len);
+            }
+            context_full = true;
+            return nullptr;
+        }
 #if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
-        if (syf.active) return forward_sycl(token, pos);
+        if (syf.active) return forward_sycl(token, pos, need_logits);
 #endif
         int dim = config.hidden_size;
         int kv_dim = config.kv_dim;
@@ -763,7 +896,7 @@ public:
                 #endif
                 for (int h = 0; h < num_heads; h++) {
                     float* q_h = q.data() + h * head_dim;
-                    float* att_h = att.data() + h * config.max_seq_len;
+                    float* att_h = att.data() + h * ctx_cap;
                     int kv_h = h / kv_mul; // GQA: map query head to kv head
 
                     // Compute attention scores: Q * K^T / sqrt(head_dim)
@@ -993,6 +1126,8 @@ public:
             compute.add(x.data(), x.data(), xb.data(), dim);
         }
 
+        if (!need_logits) return nullptr;   // see the note in forward_sycl
+
         // Final norm
         compute.rmsnorm(x.data(), x.data(), weights.output_norm, dim,
                         config.rms_norm_eps);
@@ -1035,6 +1170,10 @@ public:
     // recorded in the GGUF file.  More accurate than count_parameters()*4
     // when the model uses Q4_0 or Q8_0 weights.
     double count_weight_bytes() const {
+        // The HF directory load path has no GGUF tensor table at all, which made
+        // this return 0 and print "weights=0MB" in --info.  Those weights are
+        // materialized as fp32, so account for them that way.
+        if (gguf.tensors.empty()) return count_parameters() * 4.0;
         double bytes = 0;
         for (const auto& kv : gguf.tensors) {
             const auto& info = kv.second;
@@ -1090,8 +1229,11 @@ private:
         config.kv_dim = config.head_dim * config.num_kv_heads;
 
         // Use neox-style (halved) RoPE for Qwen and certain other models
+        // See the HF-path comment for what rope_neox actually means here (HF
+        // rotate_half, not GPT-NeoX's interleaved rotary) and why a missing
+        // architecture name fails silently as subtly wrong text.
         if (arch == "qwen2" || arch == "qwen3" || arch == "qwen2moe" ||
-            arch == "qwen35" || arch == "qwen35moe" ||
+            arch == "qwen35" || arch == "qwen35moe" || arch == "shenwen1" ||
             arch == "starcoder2" || arch == "phi3" || arch == "phi2" ||
             arch == "gpt_neox" || arch == "stablelm" || arch == "codeshell") {
             config.rope_neox = true;
@@ -1481,7 +1623,8 @@ private:
         fprintf(stderr, "\n");
 
         // Initialize KV cache
-        kv_cache.init(config.num_layers, config.max_seq_len, kv_dim);
+        init_ctx_cap();
+        kv_cache.init(config.num_layers, ctx_cap, kv_dim);
 
         return true;
     }
@@ -1501,7 +1644,7 @@ private:
         qgate.resize(config.num_heads * config.head_dim);
         k.resize(config.kv_dim);
         v.resize(config.kv_dim);
-        att.resize(static_cast<size_t>(config.num_heads) * config.max_seq_len);
+        att.resize(static_cast<size_t>(config.num_heads) * ctx_cap);
         hb.resize(config.intermediate_size);
         hb2.resize(config.intermediate_size);
         logits.resize(config.vocab_size);
@@ -1593,11 +1736,18 @@ private:
         fprintf(stderr, "  Context: %d, RoPE theta: %.0f\n",
                 config.max_seq_len, config.rope_theta);
 
-        double kv_cache_mb = 2.0 * config.num_layers * config.max_seq_len
-                             * config.kv_dim * sizeof(float) / (1024.0 * 1024.0);
+        // Report both: what the model *could* need at its full context window, and
+        // what is allocated right now.  The KV cache grows on demand (reserve_ctx /
+        // grow_ctx), so the earlier single number overstated the footprint of a
+        // normal short generation by an order of magnitude.
+        double kv_full_mb = 2.0 * config.num_layers * config.max_seq_len
+                            * config.kv_dim * sizeof(float) / (1024.0 * 1024.0);
+        double kv_now_mb = 2.0 * config.num_layers * ctx_cap
+                           * config.kv_dim * sizeof(float) / (1024.0 * 1024.0);
         double weights_mb = count_weight_bytes() / (1024.0 * 1024.0);
-        fprintf(stderr, "  Memory estimate: weights=%.0fMB, kv_cache=%.0fMB\n",
-                weights_mb, kv_cache_mb);
+        fprintf(stderr, "  Memory estimate: weights=%.0fMB, kv_cache=%.0fMB allocated"
+                        " (%.0fMB at full %d context)\n",
+                weights_mb, kv_now_mb, kv_full_mb, config.max_seq_len);
 
         if (config.qkv_bias) {
             fprintf(stderr, "  QKV bias: enabled (Qwen3-style)\n");
@@ -1669,10 +1819,23 @@ private:
         config.moe_intermediate_size = hf_config.moe_intermediate_size;
         config.shared_expert_intermediate_size = hf_config.shared_expert_intermediate_size;
 
-        // Set RoPE style for specific model families
+        // Set RoPE style for specific model families.
+        //
+        // NAMING TRAP: `rope_neox` here means the *half-split* pairing -- element j
+        // rotates with element j+rotary_dim/2 -- which is what HF calls
+        // `rotate_half` (Llama/Qwen/Mistral and nearly every current decoder).
+        // The interleaved (i, i+1) pairing is what HF calls `rotary`, and it is what
+        // GPT-NeoX itself uses. So the flag name is backwards relative to HF
+        // vocabulary; adding a new Qwen-derived architecture to the WRONG list
+        // produces plausible-looking but subtly wrong text rather than an error.
+        //
+        // Anything that copies the Qwen2 attention block (including custom
+        // checkpoints that rename model_type) must be listed here: `shenwen1` was
+        // missing and got interleaved RoPE while its modeling_*.py uses
+        // rotate_half -- verified against the reference implementation 2026-12-13.
         std::string arch = config.architecture;
         if (arch == "qwen2" || arch == "qwen3" || arch == "qwen2moe" ||
-            arch == "qwen35" || arch == "qwen35moe") {
+            arch == "qwen35" || arch == "qwen35moe" || arch == "shenwen1") {
             config.rope_neox = true;
         }
         // GPT-NeoX, StableLM, Phi-2, StarCoder2 also use NeoX-style interleaved RoPE
@@ -2039,7 +2202,8 @@ private:
         }
 
         // Initialize KV cache
-        kv_cache.init(config.num_layers, config.max_seq_len, config.kv_dim);
+        init_ctx_cap();
+        kv_cache.init(config.num_layers, ctx_cap, config.kv_dim);
 
         return true;
     }

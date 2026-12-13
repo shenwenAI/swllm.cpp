@@ -284,9 +284,18 @@ static void generate(Model& model, Sampler& sampler, const std::string& prompt,
     // Track all generated tokens for no-repeat-ngram
     std::vector<int> all_generated_tokens;
 
-    // Process prompt tokens (prefill)
+    // Size the position-strided caches (host KV, att scratch, device KV mirror and
+    // score buffer) for what this run actually needs.  Sizing them to the model's
+    // context window cost ~1.6 GB of fp32 KV up front for a chat that uses 60
+    // positions; the model limit is still respected, it just is not pre-paid.
+    model.reserve_ctx(prompt_tokens + max_tokens + 8);
+
+    // Process prompt tokens (prefill). Only the last position's logits are ever
+    // read, so skip the LM head for the rest -- that matmul is the largest single
+    // weight stream in the model (see Model::forward's need_logits).
     for (int i = 0; i < prompt_tokens; i++) {
-        model.forward(tokens[i], i);
+        model.forward(tokens[i], i, i + 1 == prompt_tokens);
+        if (model.context_full) break;
     }
 
     auto prefill_end = std::chrono::high_resolution_clock::now();
@@ -305,6 +314,7 @@ static void generate(Model& model, Sampler& sampler, const std::string& prompt,
             logits_ptr = model.logits.data();
         } else {
             logits_ptr = model.forward(next_token, pos - 1);
+            if (!logits_ptr) break;      // context exhausted; forward() already said why
         }
 
         // Sample next token with both recent tokens and all generated tokens

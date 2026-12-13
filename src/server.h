@@ -1815,13 +1815,20 @@ static std::string server_generate(Model& model, Sampler& sampler,
                                    int* out_gen_tokens    = nullptr,
                                    bool* out_eos = nullptr) {
     model.kv_cache.clear();
+    model.context_full = false;   // a previous over-long request latched the flag
 
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
     if (out_prompt_tokens) *out_prompt_tokens = static_cast<int>(tokens.size());
+    // Grow the position-strided caches to this request's length rather than having
+    // paid for the model's full context window at load time.
+    model.reserve_ctx(static_cast<int>(tokens.size()) + max_tokens + 8);
 
     // Prefill
+    // Prefill: skip the LM head except for the last position (it is the largest
+    // weight stream in the model and only the last position's logits are read).
     for (int i = 0; i < static_cast<int>(tokens.size()); i++) {
-        model.forward(tokens[i], i);
+        model.forward(tokens[i], i, i + 1 == static_cast<int>(tokens.size()));
+        if (model.context_full) break;
     }
 
     std::string output;
@@ -1834,6 +1841,7 @@ static std::string server_generate(Model& model, Sampler& sampler,
     for (int i = 0; i < max_tokens; i++) {
         float* logits = (i == 0) ? model.logits.data()
                                   : model.forward(recent.back(), pos - 1);
+        if (!logits) break;      // context exhausted; Model already reported it
         int next = model.gpu_sample(sampler, recent, all_generated_tokens);
         if (next < 0)
             next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
@@ -1861,10 +1869,16 @@ static void server_generate_stream(
     int* out_prompt_tokens = nullptr, int* out_gen_tokens = nullptr)
 {
     model.kv_cache.clear();
+    model.context_full = false;   // a previous over-long request latched the flag
     std::vector<int> tokens = model.tokenizer.encode(prompt, false);
     if (out_prompt_tokens) *out_prompt_tokens = static_cast<int>(tokens.size());
-    for (int i = 0; i < static_cast<int>(tokens.size()); i++)
-        model.forward(tokens[i], i);
+    // Grow the position-strided caches to this request's length rather than having
+    // paid for the model's full context window at load time.
+    model.reserve_ctx(static_cast<int>(tokens.size()) + max_tokens + 8);
+    for (int i = 0; i < static_cast<int>(tokens.size()); i++) {
+        model.forward(tokens[i], i, i + 1 == static_cast<int>(tokens.size()));
+        if (model.context_full) break;
+    }
 
     int pos = static_cast<int>(tokens.size());
     std::vector<int> recent;
@@ -1875,6 +1889,7 @@ static void server_generate_stream(
     for (int i = 0; i < max_tokens; i++) {
         float* logits = (i == 0) ? model.logits.data()
                                   : model.forward(recent.back(), pos - 1);
+        if (!logits) break;      // context exhausted; Model already reported it
         int next = model.gpu_sample(sampler, recent, all_generated_tokens);
         if (next < 0)
             next = sampler.sample(logits, model.config.vocab_size, recent, all_generated_tokens);
