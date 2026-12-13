@@ -1764,6 +1764,25 @@ private:
         }
         fprintf(stderr, "\n");
 
+        // Gemma's RMSNorm is y = rmsnorm(x) * (1 + w). llama.cpp adds the 1.0 at
+        // load time, so GGUF files carry the raw weight and a loader that does not
+        // add it is off by one in every norm -- which reads as noise, not as a
+        // slightly-wrong answer. Qwen3.5 needs the mirror-image treatment on the
+        // HF path only, because its GGUF conversion bakes the +1 in; see the
+        // comment there. Gemma's does not.
+        if (config.architecture == "gemma" || config.architecture == "gemma2" ||
+            config.architecture == "gemma3" || config.architecture == "gemma3n") {
+            auto add1 = [](float* a, int n) {
+                for (int i = 0; i < n; i++) a[i] += 1.0f;
+            };
+            if (weights.output_norm) add1(weights.output_norm, config.hidden_size);
+            for (auto& lw : weights.layers) {
+                if (lw.attn_norm) add1(lw.attn_norm, config.hidden_size);
+                if (lw.ffn_norm) add1(lw.ffn_norm, config.hidden_size);
+            }
+            fprintf(stderr, "  Applied Gemma (1+weight) RMSNorm correction\n");
+        }
+
         // Initialize KV cache
         init_ctx_cap();
         kv_cache.init(config.num_layers, ctx_cap, kv_dim);
