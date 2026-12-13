@@ -240,7 +240,12 @@ __global__ void attn_softmax_kernel(float* scores, const int* prm) {
     __syncthreads();
     const float mx = sred[0];
     float ssum = 0.0f;
-    for (int t = threadIdx.x; t < T; t += blockDim.x) { row[t] = __expf(row[t] - mx); ssum += row[t]; }
+            // expf, not __expf: the fast intrinsic is accurate to only a few
+            // ULP, and softmax feeds every attention layer. Over 16 of them
+            // (Llama-3.2) the hidden state drifts ~2% from the CPU forward and
+            // can flip a greedy argmax; Qwen3.5 has only 6 attention layers
+            // (the other 18 are GatedDeltaNet, no softmax) and stays under it.
+    for (int t = threadIdx.x; t < T; t += blockDim.x) { row[t] = expf(row[t] - mx); ssum += row[t]; }
     sred[0] = 0.0f;
     __syncthreads();
     #pragma unroll
@@ -741,7 +746,12 @@ void* sy_weight(const void* host, size_t bytes) {
     auto it = g_sy_weights.find(host);
     if (it != g_sy_weights.end()) return it->second;
     void* d = sy_alloc(bytes);
-    if (d) CUDA_SY_CHECK(cudaMemcpy(d, host, bytes, cudaMemcpyHostToDevice));
+    // Must be queued on g_stream: a synchronous cudaMemcpy runs on the legacy
+    // default stream, which a cudaStreamNonBlocking stream does not synchronize
+    // with, so kernels already queued could read this buffer before the upload
+    // landed. `host` is pageable, so the async copy is still host-synchronous and
+    // the buffer stays valid.
+    if (d) CUDA_SY_CHECK(cudaMemcpyAsync(d, host, bytes, cudaMemcpyHostToDevice, g_stream));
     g_sy_weights.emplace(host, d);
     return d;
 }
@@ -761,7 +771,9 @@ static void* sy_weight_q6k_padded(const void* host, size_t bytes) {
         memcpy(&tmp[b * SY_Q6K_PAD], src + b * SY_Q6K_SRC, SY_Q6K_SRC);
     void* d = sy_alloc(tmp.size());
     if (!d) return nullptr;
-    CUDA_SY_CHECK(cudaMemcpy(d, tmp.data(), tmp.size(), cudaMemcpyHostToDevice));
+    // Same ordering reason as sy_weight above.
+    CUDA_SY_CHECK(cudaMemcpyAsync(d, tmp.data(), tmp.size(),
+                                 cudaMemcpyHostToDevice, g_stream));
     g_sy_weights.emplace(host, d);
     return d;
 }
@@ -913,6 +925,9 @@ int sy_topk(const float* logits, int V, int cap, int* ids_host, float* vals_host
     global_max_kernel<<<1, 256, 0, g_stream>>>(d_max, d_gmax, ngroups);
     hist_kernel<<<(V + 255) / 256, 256, 0, g_stream>>>(reinterpret_cast<int*>(d_scr), logits, V, d_max);
 
+    // The histogram kernels above are on g_stream; these readbacks were on the
+    // legacy default stream, which does not order against a non-blocking stream.
+    CUDA_SY_CHECK(cudaStreamSynchronize(g_stream));
     int host_sc[SY_BINS + 1];
     CUDA_SY_CHECK(cudaMemcpy(host_sc, d_scr, (SY_BINS + 1) * 4, cudaMemcpyDeviceToHost));
     float hi = *reinterpret_cast<float*>(&host_sc[SY_BINS]);
