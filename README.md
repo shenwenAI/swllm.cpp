@@ -158,6 +158,8 @@ Device-side weight types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.
 > - **AMD GPUs: this is the working GPU path today** — the ROCm/HIP backend below is still unimplemented.
 > - The backend probes subgroup arithmetic at startup and only uses it if the hardware answers correctly. Intel Gen8–10 (e.g. UHD 630) reports 32-wide subgroups but its vec4 driver backend reduces over just 16 lanes; without that check every GEMV would be silently wrong. If you see `reports 32-wide subgroups but fails the reduce check` in the log, that fallback is active and expected.
 > - Tests: `ctest` runs `test_vulkan`, which cross-checks every kernel (including all four K-quant block layouts) against the CPU reference implementations.
+> - Performance probe: `./build-vk/bench_gemv [N]` reports GB/s *and* G elements/s per weight type. Batch-1 decode here is governed by the element rate (`decode ≈ params / element-rate`), which is why quantizing 0.8B from BF16 to Q4_K_M (1.5x fewer bytes) barely changes tok/s. The baseline table lives in the header comment of `tests/bench_gemv.cpp`; run it after touching any kernel. It is not a ctest test on purpose — timings make bad CI gates.
+> - Memory: the embedding table and (for tied models) the LM head stay in the file's native type, and an embedding lookup dequantizes just the one row a token needs. Qwen3.5-0.8B peaks at ~2.2 GB RSS instead of ~3.1 GB, on every backend.
 
 **Measured — Intel UHD 630 (CoffeeLake-S GT2) on an i3-9100T, 4 cores, 7.6 GB RAM, Mesa ANV (Vulkan 1.4.354), Qwen3.5-0.8B, `seed 42`, 96 tokens, median of 2 runs:**
 

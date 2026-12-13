@@ -364,6 +364,8 @@ host-coherent 内存，CPU 和 GPU 直接共享同一块物理页，连搬运都
 > **注意：**
 > - 后端启动时会**实测** subgroup 求和是否正确，只有验过才用。Intel Gen8–10（如 UHD 630）驱动上报 32 宽 subgroup，实际 vec4 后端只按 16 车道归约；不做这个检查每个 GEMV 都会静默算错。日志里出现 `reports 32-wide subgroups but fails the reduce check` 说明回退已生效，属正常。
 > - `ctest` 会跑 `test_vulkan`，逐个 kernel 与 CPU 参考实现对拍（含四种 K-quant 的块布局）。
+> - 性能探针：`./build-vk/bench_gemv [N]` 会同时给出 GB/s 和 **G 元素/秒**。batch=1 解码由**元素吞吐**决定（`decode ≈ 参数量 ÷ 元素速率`），这就是 0.8B 从 BF16 量化到 Q4_K_M（字节少 1.5 倍）却几乎不涨速度的原因。基线数值写在 `tests/bench_gemv.cpp` 顶部注释里，改过任何 kernel 都建议跑一次。它故意不进 ctest —— 计时类断言是最容易变绿的假门禁。
+> - 内存：embedding 表（以及 tied 模型的 LM head）保持文件原类型，取嵌入时只反量化当前那**一行**。Qwen3.5-0.8B 峰值 RSS 从约 3.1 GB 降到约 2.2 GB，所有后端都受益。
 
 **实测数据 —— Intel UHD 630（CoffeeLake-S GT2）+ i3-9100T（4 核）+ 7.6 GB 内存，Mesa ANV（Vulkan 1.4.354），Qwen3.5-0.8B，`seed 42`，生成 96 token，2 次取中位：**
 

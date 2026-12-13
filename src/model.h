@@ -98,7 +98,12 @@ struct LayerWeights {
 };
 
 struct ModelWeights {
-    float* token_embd = nullptr;    // [vocab_size, hidden_size] (kept as F32 for embedding lookup)
+    // Embedding table, left in the file's own type.  Only one row (hidden_size
+    // floats) is ever needed at a time, so it is dequantized on demand via
+    // Model::embedding_row() instead of being materialized as F32 -- for
+    // Qwen3.5-0.8B that table was 1017 MB resident and read ~4 KB per token.
+    QuantWeight token_embd_q;
+    float* token_embd = nullptr;    // [vocab_size, hidden_size] F32, HF load path only
     float* output_norm = nullptr;   // [hidden_size]
     QuantWeight output;             // [vocab_size, hidden_size]
     std::vector<LayerWeights> layers;
@@ -209,6 +214,7 @@ public:
     std::vector<float> hb;      // [intermediate_size]
     std::vector<float> hb2;     // [intermediate_size]
     std::vector<float> logits;  // [vocab_size]
+    std::vector<float> emb_scratch;   // one dequantized embedding row (see embedding_row)
     std::vector<float> rope_freqs; // [head_dim/2] precomputed RoPE frequencies
 
     // GatedDeltaNet recurrent states and scratch buffers (hybrid models only)
@@ -229,6 +235,23 @@ public:
     // mutex; 96 spinning worker threads fighting that mutex made CUDA
     // decode 27x SLOWER than single-threaded on A100). Pure-CPU loops
     // (attention dot products, GDN recurrence) keep full parallelism.
+    // One row of the embedding table as fp32, dequantized on demand.  Returns
+    // `dim` floats either straight out of the table (F32) or from emb_scratch.
+    // Lives outside the GPU backend guard because the CPU forward needs it too.
+    const float* embedding_row(int token, int dim) {
+        const QuantWeight& e = weights.token_embd_q;
+        if (!e.data || token < 0) return nullptr;
+        if (e.type == GGML_TYPE_F32)
+            return static_cast<const float*>(e.data) + static_cast<size_t>(token) * dim;
+        size_t blk = ggml_block_size(e.type), bsz = ggml_type_size(e.type);
+        if (!blk || !bsz || static_cast<size_t>(dim) % blk) return nullptr;
+        const uint8_t* raw = static_cast<const uint8_t*>(e.data) +
+                             static_cast<size_t>(token) * (dim / blk) * bsz;
+        emb_scratch.resize(dim);
+        dequantize(raw, emb_scratch.data(), dim, e.type);
+        return emb_scratch.data();
+    }
+
     // Debug aid (SWLLM_DEBUG_VEC=1): fingerprint a vector so the CPU and device
     // forwards of the same token can be diffed without dumping megabytes.
     void dbg_vec(const char* tag, const float* p, size_t n) const {
@@ -444,8 +467,9 @@ public:
         const int qkv_rows = 2 * n_kh_g * kd_h
                              + config.linear_num_value_heads * vd_h;
         const int cw = config.linear_conv_kernel_dim;
-        sy_h2d(syf.x, weights.token_embd + static_cast<size_t>(token) * dim,
-               static_cast<size_t>(dim) * 4);
+        const float* emb = embedding_row(token, dim);
+        if (!emb) return logits.data();      // validated at load; cannot happen
+        sy_h2d(syf.x, emb, static_cast<size_t>(dim) * 4);
         for (int l = 0; l < config.num_layers; l++) {
             const LayerWeights& lw = weights.layers[l];
             sy_rmsnorm(syf.xb, syf.x, dnorm(lw.attn_norm, dim), 1, dim, eps);
@@ -659,8 +683,10 @@ public:
         int num_kv_heads = config.num_kv_heads;
         int kv_mul = num_heads / num_kv_heads; // GQA multiplier
 
-        // Token embedding lookup
-        memcpy(x.data(), weights.token_embd + token * dim, dim * sizeof(float));
+        // Token embedding lookup (dequantized per row; the table stays native)
+        const float* emb = embedding_row(token, dim);
+        if (!emb) { fprintf(stderr, "Error: bad embedding lookup (token %d)\n", token); return logits.data(); }
+        memcpy(x.data(), emb, dim * sizeof(float));
 
         // Process each transformer layer
         for (int l = 0; l < config.num_layers; l++) {
@@ -1283,28 +1309,28 @@ private:
         int n_heads = config.num_heads;
         int head_dim = config.head_dim;
 
-        weights.token_embd = load_tensor("token_embd.weight",
-            static_cast<int64_t>(config.vocab_size) * dim);
+        // Keep the embedding table in the file's native type.  Lookups take one row
+        // at a time (embedding_row) and, when the model ties embeddings, the LM head
+        // reuses the same raw tensor -- so the full F32 copy is never needed.  For
+        // Qwen3.5-0.8B that copy cost 1017 MB resident where BF16 is 508 MB and the
+        // Q4_K_M file's Q6_K is 209 MB, and it was read ~4 KB per token.
+        weights.token_embd_q = load_tensor_raw("token_embd.weight",
+            static_cast<int64_t>(config.vocab_size) * dim, true);
         weights.output_norm = load_tensor("output_norm.weight", dim);
         weights.output = load_tensor_raw("output.weight",
             static_cast<int64_t>(config.vocab_size) * dim, true);
+        if (!weights.output.valid()) weights.output = weights.token_embd_q;   // tied
 
-        // If output weights are not present, use token embeddings (weight tying).
-        // Reference the *raw* GGUF tensor in its native type rather than the F32
-        // dequantized copy: the LM head is the largest single per-token read, and
-        // for Qwen3.5-0.8B that is 1017 MB as F32 vs 508 MB (BF16 file) or 209 MB
-        // (Q6_K in a Q4_K_M file).  cpu_matmul_transposed_q and the CUDA/Vulkan
-        // device GEMVs all consume BF16/Q6_K directly, and the pointer stays valid
-        // because it aliases gguf's own buffer.
-        if (!weights.output.valid()) {
-            weights.output = load_tensor_raw("token_embd.weight",
-                static_cast<int64_t>(config.vocab_size) * dim, true);
-        }
-        if (!weights.output.valid()) {
-            weights.output = {weights.token_embd, GGML_TYPE_F32};
+        // embedding_row slices the table into whole blocks per row
+        size_t eblk = ggml_block_size(weights.token_embd_q.type);
+        if (weights.token_embd_q.valid() && weights.token_embd_q.type != GGML_TYPE_F32 &&
+            (!eblk || static_cast<size_t>(dim) % eblk)) {
+            fprintf(stderr, "Error: token_embd type %d (block %zu) does not divide dim %d\n",
+                    static_cast<int>(weights.token_embd_q.type), eblk, dim);
+            return false;
         }
 
-        if (!weights.token_embd || !weights.output_norm) {
+        if (!weights.token_embd_q.valid() || !weights.output_norm) {
             fprintf(stderr, "Error: missing essential model weights\n");
             return false;
         }
@@ -1776,6 +1802,9 @@ private:
 
         // Load embedding and output weights
         weights.token_embd = load_hf_tensor("token_embd.weight", gguf_to_hf);
+        // HF tensors arrive as F32, so embedding_row's fast path applies directly
+        if (weights.token_embd)
+            weights.token_embd_q = {weights.token_embd, GGML_TYPE_F32};
         weights.output_norm = load_hf_tensor("output_norm.weight", gguf_to_hf);
 
         // Output/lm_head - may use weight tying

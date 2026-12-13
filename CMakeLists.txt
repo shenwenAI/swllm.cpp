@@ -31,7 +31,16 @@ if(LLM_OPENMP)
     if(OpenMP_CXX_FOUND)
         message(STATUS "OpenMP found: ${OpenMP_CXX_VERSION}")
     else()
-        message(STATUS "OpenMP not found, disabling")
+        # Was a STATUS line, which nobody reads: without OpenMP the whole CPU
+        # inference path silently runs on a single thread (~6% of a 16-thread
+        # laptop), which looks like a slow GPU/engine rather than a missing flag.
+        message(WARNING
+            "OpenMP NOT found - CPU inference will run SINGLE-THREADED and will look "
+            "~4-8x slower than expected.\n"
+            "  MSVC: use a Visual Studio toolset (VS2019+ adds /openmp automatically)\n"
+            "  Clang: needs -fopenmp plus libomp (apt install libomp-dev)\n"
+            "  GCC: usually just apt install libgomp1 / make sure CXX is not a "
+            "restricted cross-toolchain")
         set(LLM_OPENMP OFF)
     endif()
 endif()
@@ -171,6 +180,22 @@ if(GPU_BACKEND STREQUAL "Vulkan")
     endif()
     add_dependencies(test_vulkan vk_shaders)
     add_test(NAME test_vulkan COMMAND test_vulkan)
+
+    # GEMV throughput probe.  Built but intentionally NOT added as a test: timings
+    # depend on clocks, thermals and load, so it is a manual regression tool.
+    add_executable(bench_gemv tests/bench_gemv.cpp src/vulkan_sy.cpp)
+    target_include_directories(bench_gemv PRIVATE src ${Vulkan_INCLUDE_DIR}
+                               ${CMAKE_CURRENT_BINARY_DIR})
+    target_compile_definitions(bench_gemv PRIVATE LLM_USE_VULKAN)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(bench_gemv PRIVATE OpenMP::OpenMP_CXX)
+        target_compile_definitions(bench_gemv PRIVATE LLM_USE_OPENMP)
+    endif()
+    target_link_libraries(bench_gemv PRIVATE ${Vulkan_LIBRARY})
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(bench_gemv PRIVATE m)
+    endif()
+    add_dependencies(bench_gemv vk_shaders)
 endif()
 
 if(LLM_CUDA)
