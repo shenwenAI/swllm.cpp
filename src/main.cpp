@@ -551,6 +551,14 @@ int main(int argc, char** argv) {
         omp_set_num_threads(cfg.num_threads);
     }
     fprintf(stderr, "CPU threads: %d\n", omp_get_max_threads());
+#else
+    // Printed unconditionally on purpose.  This line used to live inside the
+    // OpenMP branch, so a build without OpenMP said nothing at all and a user
+    // seeing ~6% CPU utilisation had no way to tell that the engine was running
+    // single-threaded because the flag never made it into the compile.
+    fprintf(stderr, "CPU threads: 1 (this build has NO OpenMP -- CPU inference is "
+                    "single-threaded; --threads has no effect. Re-run cmake and check "
+                    "for the 'OpenMP NOT found' warning.)\n");
 #endif
 
     // Load model
