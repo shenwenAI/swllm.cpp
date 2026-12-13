@@ -193,6 +193,55 @@ inline void dequantize_q5_0(const void* src, float* dst, int64_t n) {
     }
 }
 
+// Dequantize Q4_1 block: 32 elements = f16 d (2) + f16 m (2) + 16 nibble bytes.
+// Same adjacent nibble pairing as Q4_0 (low -> element j, high -> element j+16),
+// but asymmetric: y = d * nibble + m, with no -8 offset.
+inline void dequantize_q4_1(const void* src, float* dst, int64_t n) {
+    const uint8_t* data = static_cast<const uint8_t*>(src);
+    const int bytes_per_block = 20; // 2 + 2 + 16
+    int64_t num_blocks = n / 32;
+    for (int64_t b = 0; b < num_blocks; b++) {
+        const uint8_t* blk = data + b * bytes_per_block;
+        uint16_t d_h, m_h;
+        memcpy(&d_h, blk, 2);
+        memcpy(&m_h, blk + 2, 2);
+        const float d = fp16_to_fp32(d_h);
+        const float m = fp16_to_fp32(m_h);
+        const uint8_t* qs = blk + 4;
+        for (int j = 0; j < 16; j++) {
+            uint8_t byte = qs[j];
+            dst[b * 32 + j]      = static_cast<float>(byte & 0x0F) * d + m;
+            dst[b * 32 + j + 16] = static_cast<float>(byte >> 4)   * d + m;
+        }
+    }
+}
+
+// Dequantize Q5_1 block: 32 elements = f16 d (2) + f16 m (2) + qh (4) + 16 nibble
+// bytes. Fifth bit comes from qh exactly as in Q5_0; y = d * nibble5 + m.
+inline void dequantize_q5_1(const void* src, float* dst, int64_t n) {
+    const uint8_t* data = static_cast<const uint8_t*>(src);
+    const int bytes_per_block = 24; // 2 + 2 + 4 + 16
+    int64_t num_blocks = n / 32;
+    for (int64_t b = 0; b < num_blocks; b++) {
+        const uint8_t* blk = data + b * bytes_per_block;
+        uint16_t d_h, m_h;
+        memcpy(&d_h, blk, 2);
+        memcpy(&m_h, blk + 2, 2);
+        const float d = fp16_to_fp32(d_h);
+        const float m = fp16_to_fp32(m_h);
+        uint32_t qh;
+        memcpy(&qh, blk + 4, 4);
+        const uint8_t* qs = blk + 8;
+        for (int j = 0; j < 16; j++) {
+            uint8_t byte = qs[j];
+            int x0 = (byte & 0x0F) | (((qh >> j)        & 1) << 4);
+            int x1 = (byte >> 4)   | (((qh >> (j + 16)) & 1) << 4);
+            dst[b * 32 + j]      = static_cast<float>(x0) * d + m;
+            dst[b * 32 + j + 16] = static_cast<float>(x1) * d + m;
+        }
+    }
+}
+
 // Convert F16 array to F32
 inline void dequantize_f16(const void* src, float* dst, int64_t n) {
     const uint16_t* data = static_cast<const uint16_t*>(src);
@@ -508,8 +557,14 @@ inline void dequantize(const void* src, float* dst, int64_t n, GGMLType type) {
         case GGML_TYPE_Q4_0:
             dequantize_q4_0(src, dst, n);
             break;
+        case GGML_TYPE_Q4_1:
+            dequantize_q4_1(src, dst, n);
+            break;
         case GGML_TYPE_Q5_0:
             dequantize_q5_0(src, dst, n);
+            break;
+        case GGML_TYPE_Q5_1:
+            dequantize_q5_1(src, dst, n);
             break;
         case GGML_TYPE_Q8_0:
             dequantize_q8_0(src, dst, n);
@@ -536,8 +591,12 @@ inline void dequantize(const void* src, float* dst, int64_t n, GGMLType type) {
             dequantize_f8_e5m2(src, dst, n);
             break;
         default:
+            // Zero dst explicitly. Leaving it untouched meant callers that pass a
+            // value-initialized buffer silently got a zero weight matrix, i.e. a
+            // model that still produces plausible text with those tensors deleted.
             fprintf(stderr, "Error: unsupported quantization type %s for dequantization\n",
                     ggml_type_name(type));
+            memset(dst, 0, static_cast<size_t>(n) * sizeof(float));
             break;
     }
 }

@@ -501,7 +501,17 @@ public:
             // F32/F16/BF16 everywhere; K-quant GEMV kernels exist on CUDA/Vulkan.
             if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16)
                 return true;
-#if defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
+#if defined(LLM_USE_CUDA)
+            // CUDA additionally accepts anything tensor.h can dequantize: dqw()
+            // expands those to F32 once at upload time, so a file containing e.g.
+            // Q4_0 or Q5_0 tensors still gets the device pipeline instead of
+            // silently running the CPU forward under --gpu.
+            return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K ||
+                   t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_0 ||
+                   t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_1 ||
+                   t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K ||
+                   t == GGML_TYPE_F8_E4M3 || t == GGML_TYPE_F8_E5M2;
+#elif defined(LLM_USE_VULKAN)
             return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q5_K;
 #else
             return false;
@@ -634,10 +644,41 @@ public:
         return true;
     }
 
+#ifdef LLM_USE_CUDA
+    // Types the device GEMV kernels read natively. Anything else is expanded to
+    // F32 once and cached here, keyed by the host pointer (stable for the life of
+    // the model), so the expansion never repeats per token.
+    static bool sy_native_type(GGMLType t) {
+        return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 ||
+               t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
+               t == GGML_TYPE_Q6_K;
+    }
+    std::unordered_map<const void*, void*> f32_weight_cache;
+
+    void* dqw_f32_expand(const QuantWeight& w, int N, int K) {
+        auto it = f32_weight_cache.find(w.data);
+        if (it != f32_weight_cache.end()) return it->second;
+        const size_t nelems = static_cast<size_t>(N) * static_cast<size_t>(K);
+        if (nelems == 0) return nullptr;
+        std::vector<float> tmp(nelems);
+        dequantize(w.data, tmp.data(), static_cast<int64_t>(nelems), w.type);
+        void* d = sy_upload_f32(tmp.data(), nelems);
+        if (d) f32_weight_cache.emplace(w.data, d);
+        return d;
+    }
+#endif
+
     void* dqw(const QuantWeight& w, int N, int K) {
 #ifdef LLM_USE_CUDA
         // typed: lets the CUDA backend pad Q6_K to an 8-aligned block stride so
         // its kernel can use word loads instead of 16 byte loads per lane.
+        if (sy_native_type(w.type))
+            return sy_weight_typed(w.data, sy_wq_bytes(w, N, K), (int)w.type);
+        // No native kernel for this format: expand to F32 so the model still runs
+        // on the GPU. sy_upload_f32 registers the buffer's effective type, so the
+        // sy_gemv call sites keep passing w.type and get the F32 kernel anyway.
+        void* d = dqw_f32_expand(w, N, K);
+        if (d) return d;
         return sy_weight_typed(w.data, sy_wq_bytes(w, N, K), (int)w.type);
 #else
         return sy_weight(w.data, sy_wq_bytes(w, N, K));

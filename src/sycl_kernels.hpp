@@ -61,7 +61,11 @@ void* sy_weight(const void* host, size_t bytes);
 // As sy_weight, but allowed to change the on-device layout for a type that
 // benefits from it (Q6_K is padded to an 8-aligned stride). Callers must use
 // this rather than sy_weight for weight tensors handed to sy_gemv.
-void* sy_weight_typed(const void* host, size_t bytes, int ggml_type);    // lazily upload, cached by ptr
+void* sy_weight_typed(const void* host, size_t bytes, int ggml_type);
+// Upload an already-dequantized F32 buffer and record its effective device type,
+// so sy_gemv dispatches it to the F32 kernel regardless of the file's own type.
+void* sy_upload_f32(const float* host, size_t nelems);
+void  sy_register_dev_type(const void* dev_ptr, int type);    // lazily upload, cached by ptr
 
 // out[N] = W[N,K] @ x[K]; x,out device fp32; w device in ggml_type.
 void sy_gemv(void* out, const float* x, const void* w, int ggml_type, int N, int K);

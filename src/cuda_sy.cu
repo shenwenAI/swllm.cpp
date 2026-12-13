@@ -783,7 +783,29 @@ void* sy_weight_typed(const void* host, size_t bytes, int ggml_type) {
     return sy_weight(host, bytes);
 }
 
+// Effective on-device type per uploaded buffer. Usually the file's own type;
+// overridden to F32 for buffers sy_upload_f32() expanded because no native kernel
+// exists for their format. Keyed by device pointer so callers keep passing the
+// type from the file and nothing in forward_sycl has to change.
+static std::unordered_map<const void*, int> g_dev_type;
+
+void sy_register_dev_type(const void* dev_ptr, int type) {
+    if (dev_ptr) g_dev_type[dev_ptr] = type;
+}
+
+// Upload an already-dequantized F32 buffer and record that it is F32.
+void* sy_upload_f32(const float* host, size_t nelems) {
+    const size_t bytes = nelems * sizeof(float);
+    void* d = sy_alloc(bytes);
+    if (!d) return nullptr;
+    CUDA_SY_CHECK(cudaMemcpyAsync(d, host, bytes, cudaMemcpyHostToDevice, g_stream));
+    g_dev_type[d] = GGML_TYPE_F32;
+    return d;
+}
+
 void sy_gemv(void* out, const float* x, const void* w, int type, int N, int K) {
+    auto dit = g_dev_type.find(w);
+    if (dit != g_dev_type.end()) type = dit->second;
     dim3 blk(32, 8);
     dim3 grd((N + 7) / 8);
     if (type == GGML_TYPE_Q8_0) { gemv_q8_0_kernel<<<grd, blk, 0, g_stream>>>((float*)out, x, (const uint8_t*)w, N, K); return; }
