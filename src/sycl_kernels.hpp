@@ -57,7 +57,11 @@ void  sy_h2d(void* dst, const void* src, size_t bytes);   // async
 void  sy_d2h(void* dst, const void* src, size_t bytes);   // async
 void  sy_d2d(void* dst, const void* src, size_t bytes);   // async, device-device
 void  sy_wait();                                    // drain queue; throws on error
-void* sy_weight(const void* host, size_t bytes);    // lazily upload, cached by ptr
+void* sy_weight(const void* host, size_t bytes);
+// As sy_weight, but allowed to change the on-device layout for a type that
+// benefits from it (Q6_K is padded to an 8-aligned stride). Callers must use
+// this rather than sy_weight for weight tensors handed to sy_gemv.
+void* sy_weight_typed(const void* host, size_t bytes, int ggml_type);    // lazily upload, cached by ptr
 
 // out[N] = W[N,K] @ x[K]; x,out device fp32; w device in ggml_type.
 void sy_gemv(void* out, const float* x, const void* w, int ggml_type, int N, int K);

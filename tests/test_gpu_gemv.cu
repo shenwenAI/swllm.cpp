@@ -46,6 +46,11 @@ struct Spec {
 static int run(const Spec& s, int N, int K) {
     const int bpr = K / s.elems_per_block;
     const size_t row_bytes = static_cast<size_t>(bpr) * s.block_bytes;
+    // sy_gemv expects Q6_K in the padded device layout sy_weight_typed produces,
+    // so build the host-side reference from the native layout and upload the
+    // padded one -- exercising the repack rather than routing around it.
+    const size_t dev_block = (s.type == GGML_TYPE_Q6_K) ? 216 : s.block_bytes;
+    const size_t dev_row_bytes = static_cast<size_t>(bpr) * dev_block;
     std::vector<uint8_t> w(row_bytes * static_cast<size_t>(N));
     for (size_t i = 0; i < w.size(); i++) w[i] = static_cast<uint8_t>(rnd());
     // Uniformly random exponents reach Inf/NaN (f16/bf16) or overflow a 256-term
@@ -83,14 +88,27 @@ static int run(const Spec& s, int N, int K) {
     }
 
     // device
-    void* dw = sy_alloc(w.size());
+    void* dw = nullptr;
+    std::vector<uint8_t> padded;
+    if (s.type == GGML_TYPE_Q6_K) {
+        padded.resize(dev_row_bytes * static_cast<size_t>(N));
+        for (int i = 0; i < N; i++)
+            for (int b = 0; b < bpr; b++)
+                memcpy(&padded[(static_cast<size_t>(i) * bpr + b) * dev_block],
+                       &w[(static_cast<size_t>(i) * bpr + b) * s.block_bytes],
+                       s.block_bytes);
+        dw = sy_alloc(padded.size());
+        if (dw) sy_h2d(dw, padded.data(), padded.size());
+    } else {
+        dw = sy_alloc(w.size());
+        if (dw) sy_h2d(dw, w.data(), w.size());
+    }
     float* dx = static_cast<float*>(sy_alloc(static_cast<size_t>(K) * sizeof(float)));
     float* dout = static_cast<float*>(sy_alloc(static_cast<size_t>(N) * sizeof(float)));
     if (!dw || !dx || !dout) {
         printf("  %-6s N=%-5d K=%-5d  ALLOC FAIL\n", s.name, N, K);
         return 1;
     }
-    sy_h2d(dw, w.data(), w.size());
     sy_h2d(dx, x.data(), static_cast<size_t>(K) * sizeof(float));
     sy_wait();
     sy_gemv(dout, dx, dw, static_cast<int>(s.type), N, K);

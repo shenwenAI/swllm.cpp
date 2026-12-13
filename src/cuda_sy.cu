@@ -14,11 +14,19 @@
 #include "sycl_kernels.hpp"
 #include "gguf.h"
 
+// Q6_K blocks are 210 bytes on disk, which is not a multiple of 4, so a kernel
+// reading them cannot use word loads. sy_weight_q6k_padded() re-pads each block to
+// 216 bytes (8-aligned) at upload time. Defined here because both the repack and
+// the kernel need it and the kernel appears first in this file.
+#define SY_Q6K_SRC 210
+#define SY_Q6K_PAD 216
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
+#include <vector>   // staging buffer for the Q6_K repack
 
 #define CUDA_SY_CHECK(err) do { \
     cudaError_t err_ = (err); \
@@ -471,7 +479,10 @@ __global__ void gemv_q6_k_kernel(float* __restrict__ out, const float* __restric
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     const int nb = K / 256;
-    const uint8_t* wrow = w + (size_t)row * nb * 210;
+    // Blocks arrive padded to 216 bytes (see sy_weight_q6k_padded) so that the
+    // ql/qh offsets below, which are multiples of 8 within a block, are also
+    // 8-aligned in absolute terms and can be read with uint2.
+    const uint8_t* wrow = w + (size_t)row * nb * SY_Q6K_PAD;
     const int e0 = threadIdx.x * 8;
     const int h = e0 / 128, r = e0 % 128, pp = r / 32, l0 = r % 32;
     const int qoff = h * 64 + (pp & 1) * 32 + l0;
@@ -481,21 +492,28 @@ __global__ void gemv_q6_k_kernel(float* __restrict__ out, const float* __restric
     const int sidx = h * 8 + l0 / 16 + 2 * pp;
     float acc = 0.0f;
     for (int p = 0; p < nb; p++) {
-        const uint8_t* blk = wrow + (size_t)p * 210;
+        const uint8_t* blk = wrow + (size_t)p * SY_Q6K_PAD;
         const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 208));
         const float sc = (float)reinterpret_cast<const int8_t*>(blk + 192)[sidx];
         // d*sc is constant across this lane's 8 elements; hoisting it removes one
         // of the three multiplies per element, and fmaf collapses the rest.
-        // Byte loads stay: the 210-byte block stride is not a multiple of 4, so
-        // odd blocks would misalign any word load.
         const float dsc = d * sc;
         const float4 xa = *reinterpret_cast<const float4*>(x + (size_t)p * 256 + e0);
         const float4 xb4 = *reinterpret_cast<const float4*>(x + (size_t)p * 256 + e0 + 4);
         const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+        // One 8-byte load each for ql and qh, replacing 16 byte loads. qoff and
+        // hoff are multiples of 8 by construction and the padded block base is
+        // 8-aligned, so both are legal uint2 reads.
+        const uint2 qlw = *reinterpret_cast<const uint2*>(blk + qoff);
+        const uint2 qhw = *reinterpret_cast<const uint2*>(blk + 128 + hoff);
+        const unsigned qlb[2] = {qlw.x, qlw.y};
+        const unsigned qhb[2] = {qhw.x, qhw.y};
         #pragma unroll
         for (int i = 0; i < 8; i++) {
-            int q = (blk[qoff + i] >> nsh) & 0xF;
-            q |= ((int)((blk[128 + hoff + i] >> hsh) & 3) << 4);
+            const unsigned qb = (qlb[i >> 2] >> ((i & 3) * 8)) & 0xFFu;
+            const unsigned hb = (qhb[i >> 2] >> ((i & 3) * 8)) & 0xFFu;
+            int q = (int)((qb >> nsh) & 0xF);
+            q |= ((int)((hb >> hsh) & 3) << 4);
             acc = fmaf(dsc * (float)(q - 32), xv[i], acc);
         }
     }
@@ -699,6 +717,31 @@ void* sy_weight(const void* host, size_t bytes) {
     if (d) CUDA_SY_CHECK(cudaMemcpy(d, host, bytes, cudaMemcpyHostToDevice));
     g_sy_weights.emplace(host, d);
     return d;
+}
+
+// Padding to 216 makes every ql/qh offset 8-aligned (they are already multiples of
+// 8 within the block) and lets the kernel use uint2 loads instead of 16 byte loads.
+// Costs 2.9% more device memory and one pass over the tensor at load time; nothing
+// per token.
+static void* sy_weight_q6k_padded(const void* host, size_t bytes) {
+    auto it = g_sy_weights.find(host);
+    if (it != g_sy_weights.end()) return it->second;
+    const size_t nblk = bytes / SY_Q6K_SRC;
+    if (nblk * SY_Q6K_SRC != bytes) return sy_weight(host, bytes);  // unexpected; stay safe
+    std::vector<uint8_t> tmp(nblk * SY_Q6K_PAD);
+    const uint8_t* src = static_cast<const uint8_t*>(host);
+    for (size_t b = 0; b < nblk; b++)
+        memcpy(&tmp[b * SY_Q6K_PAD], src + b * SY_Q6K_SRC, SY_Q6K_SRC);
+    void* d = sy_alloc(tmp.size());
+    if (!d) return nullptr;
+    CUDA_SY_CHECK(cudaMemcpy(d, tmp.data(), tmp.size(), cudaMemcpyHostToDevice));
+    g_sy_weights.emplace(host, d);
+    return d;
+}
+
+void* sy_weight_typed(const void* host, size_t bytes, int ggml_type) {
+    if (ggml_type == GGML_TYPE_Q6_K) return sy_weight_q6k_padded(host, bytes);
+    return sy_weight(host, bytes);
 }
 
 void sy_gemv(void* out, const float* x, const void* w, int type, int N, int K) {

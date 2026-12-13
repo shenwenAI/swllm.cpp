@@ -608,7 +608,13 @@ public:
     }
 
     void* dqw(const QuantWeight& w, int N, int K) {
+#ifdef LLM_USE_CUDA
+        // typed: lets the CUDA backend pad Q6_K to an 8-aligned block stride so
+        // its kernel can use word loads instead of 16 byte loads per lane.
+        return sy_weight_typed(w.data, sy_wq_bytes(w, N, K), (int)w.type);
+#else
         return sy_weight(w.data, sy_wq_bytes(w, N, K));
+#endif
     }
     float* dnorm(float* p, int n) { return static_cast<float*>(sy_weight(p, (size_t)n * 4)); }
 
