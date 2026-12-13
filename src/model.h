@@ -399,6 +399,20 @@ public:
                 tag, n, s, sqrt(q / (double)n), am, p[am]);
     }
 
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
+    // Same fingerprint, but for a vector that lives in device memory. dbg_vec
+    // walks its pointer on the host, so passing it a device address segfaults --
+    // which is what SWLLM_DEBUG_VEC=1 did on every device-path run.
+    void dbg_vec_dev(const char* tag, const float* dptr, size_t n) const {
+        static const bool on = getenv("SWLLM_DEBUG_VEC") != nullptr;
+        if (!on || !dptr) return;
+        std::vector<float> h(n);
+        sy_d2h(h.data(), dptr, n * sizeof(float));
+        sy_wait();
+        dbg_vec(tag, h.data(), n);
+    }
+#endif
+
     inline int region_threads() const {
 #ifdef LLM_USE_OPENMP
         // Device-resident forward: device calls serialize on a mutex, and
@@ -778,8 +792,8 @@ public:
             // Synchronizing inside a capture is illegal, and dbg_vec reads host
             // memory the D2H has not landed in yet.
             sy_wait();
-            dbg_vec("h_dev", (const float*)syf.x, dim);
-            dbg_vec("logits_dev", logits.data(), V);
+            dbg_vec_dev("h_dev", syf.x, dim);          // device memory
+            dbg_vec("logits_dev", logits.data(), V);    // already host side
         }
         return logits.data();
     }
