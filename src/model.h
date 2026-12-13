@@ -309,6 +309,12 @@ public:
     bool grow_ctx(int seq_len) {
         if (seq_len <= ctx_cap) return true;
         if (seq_len > config.max_seq_len) return false;    // past the model itself
+#ifdef LLM_USE_CUDA
+        // The graph baked in the old kv/scores addresses; drop it so the next
+        // decode token re-captures against the new buffers.
+        if (syf.graph_exec) { sy_graph_destroy(syf.graph_exec); syf.graph_exec = nullptr; }
+        syf.graph_warm = false;
+#endif
         // Grow geometrically.  Growing to exactly seq_len reallocated and copied
         // the whole cache on *every* token once the limit was hit (O(n^2) and a log
         // line per token -- caught by the 700-token regression run).
@@ -422,6 +428,11 @@ public:
         bool gqa = false;
         int nfull = 0, nlin = 0;
         std::vector<int> full_slot, lin_slot;   // layer -> device buffer slot
+#ifdef LLM_USE_CUDA
+        void* graph_exec = nullptr;   // instantiated whole-token graph
+        bool  graph_warm = false;     // one eager decode token has run
+        int   graph_tcap = 0;         // positions the captured grid covers
+#endif
     };
     SyFwd syf;
 
@@ -561,6 +572,16 @@ public:
         if (syf.gconv) sy_zero(syf.gconv, static_cast<size_t>(ls) * gconv_s * 4);
         sy_wait();
         syf.active = true;
+#ifdef LLM_USE_CUDA
+        // The attn_scores grid is baked in at capture time, so cap how far a
+        // replayed graph may run; past that the eager path takes over (still
+        // correct, just not graphed). grow_ctx drops the graph because it moves
+        // kv/scores out from under it.
+        syf.graph_tcap = static_cast<int>(MS < 2048 ? MS : 2048);
+        sy_set_graph_tcap(syf.graph_tcap);
+        syf.graph_exec = nullptr;
+        syf.graph_warm = false;
+#endif
         fprintf(stderr, "  Device-resident forward: active (%.0f MB on GPU)\n",
                 (static_cast<double>(sy_wq_bytes(weights.output, config.vocab_size, dim))
                  + (double)(syf.nfull ? MS * kvd * 2 * 4ull * syf.nfull : 0)
@@ -574,7 +595,10 @@ public:
     }
     float* dnorm(float* p, int n) { return static_cast<float*>(sy_weight(p, (size_t)n * 4)); }
 
-    float* forward_sycl(int token, int pos, bool need_logits) {
+    // Runs one token on the device pipeline. `capturing` means the calls are
+    // being recorded into a CUDA graph rather than executed, so anything that
+    // would synchronize or read back results has to be skipped.
+    float* forward_sycl_body(int token, int pos, bool need_logits, bool capturing) {
         const int dim = config.hidden_size, hd = config.head_dim;
         const int nh = config.num_heads, nkv = config.num_kv_heads;
         const int kv_mul = nh / nkv;
@@ -592,7 +616,14 @@ public:
         const int cw = config.linear_conv_kernel_dim;
         const float* emb = embedding_row(token, dim);
         if (!emb) return logits.data();      // validated at load; cannot happen
+#ifdef LLM_USE_CUDA
+        sy_push_params();     // H2D of pos/T; recorded as a graph node
+        // The row itself was staged into pinned memory by forward_sycl, so this
+        // only enqueues the copy -- which is what makes it a graph node.
+        sy_push_emb(syf.x, static_cast<size_t>(dim) * 4);
+#else
         sy_h2d(syf.x, emb, static_cast<size_t>(dim) * 4);
+#endif
         for (int l = 0; l < config.num_layers; l++) {
             const LayerWeights& lw = weights.layers[l];
             sy_rmsnorm(syf.xb, syf.x, dnorm(lw.attn_norm, dim), 1, dim, eps);
@@ -613,10 +644,17 @@ public:
                 if (lw.attn_k_norm)
                     sy_rmsnorm(syf.k, syf.k, dnorm(lw.attn_k_norm, hd), nkv, hd, eps);
                 sy_rope(syf.q, syf.k, nq, kvd, hd, config.rope_dim, pos, syf.freqs);
+#ifdef LLM_USE_CUDA
+                // Offset taken from d_params on the device: a host-computed
+                // pointer here would freeze one position into the graph.
+                sy_kv_write(syf.kv, syf.k, syf.v, syf.full_slot[l],
+                            static_cast<long>(MS), kvd);
+#else
                 float* kb = syf.kv + ((size_t)syf.full_slot[l] * 2 * MS + pos) * kvd;
                 float* vb = kb + (size_t)MS * kvd;
                 sy_h2d(kb, syf.k, kvd * 4);            // device->device write
                 sy_h2d(vb, syf.v, kvd * 4);
+#endif
                 const int T = pos + 1;
                 sy_attn_scores(syf.scores, syf.q,
                                syf.kv + (size_t)syf.full_slot[l] * 2 * MS * kvd,
@@ -693,18 +731,87 @@ public:
         // prefill only the LAST position's logits are ever read. Skipping it for
         // the other positions removes most of the prompt-processing traffic.
         if (!need_logits) {
-            sy_wait();
+            if (!capturing) sy_wait();
             return nullptr;
         }
         sy_rmsnorm(syf.x, syf.x, dnorm(weights.output_norm, dim), 1, dim, eps);
         sy_gemv(syf.logits, syf.x, dqw(weights.output, V, dim),
                 weights.output.type, V, dim);
         sy_d2h(logits.data(), syf.logits, static_cast<size_t>(V) * 4);
-        sy_wait();
-        dbg_vec("h_dev", (const float*)syf.x, dim);
-        dbg_vec("logits_dev", logits.data(), V);
+        if (!capturing) {
+            // Synchronizing inside a capture is illegal, and dbg_vec reads host
+            // memory the D2H has not landed in yet.
+            sy_wait();
+            dbg_vec("h_dev", (const float*)syf.x, dim);
+            dbg_vec("logits_dev", logits.data(), V);
+        }
         return logits.data();
     }
+
+#ifdef LLM_USE_CUDA
+    // Whole-token CUDA graph: replay when one is live, capture on the second
+    // decode token (the first runs eager so every lazily-uploaded weight -- the
+    // LM head among them, which prefill skips -- is already resident, since
+    // cudaMalloc during capture is illegal), and fall back to eager for prompts,
+    // for positions past the capture bound, and if capture or instantiate fails.
+    float* forward_sycl(int token, int pos, bool need_logits) {
+        if (!syf.active) return forward_sycl_body(token, pos, need_logits, false);
+        sy_stage_params(pos, pos + 1);
+        const size_t emb_bytes = static_cast<size_t>(config.hidden_size) * 4;
+        {   // stage the embedding row for this token whether or not we replay
+            const float* emb = embedding_row(token, config.hidden_size);
+            if (emb) sy_stage_emb(emb, emb_bytes);
+        }
+        static const bool gdbg = getenv("SWLLM_GRAPH_DEBUG") != nullptr;
+        // Opt-in via SWLLM_GRAPH=1 so graph and eager can be A/B'd on one binary.
+        // It defaults OFF because on this workload it measured neutral -- within
+        // run-to-run noise on both 0.8B and 9B -- so the well-exercised eager path
+        // stays the default. Decode here is bound by GPU-side per-kernel cost
+        // across ~600 very small launches, not by host-side submission rate; a
+        // graph removes the latter and not the former. Fusing the small
+        // elementwise/GDN kernels is what would actually move this number.
+        static const bool guse = [] {
+            const char* e = getenv("SWLLM_GRAPH");
+            return e && e[0] == '1';     // opt-in; measured neutral, see below
+        }();
+        const bool capturable = guse && need_logits && syf.graph_tcap > 0 &&
+                                (pos + 1) <= syf.graph_tcap;
+        if (capturable && syf.graph_exec) {
+            if (gdbg) {
+                static long replays = 0;
+                if (++replays == 1) fprintf(stderr, "  [graph] replaying\n");
+            }
+            sy_graph_launch(syf.graph_exec);
+            sy_wait();
+            return logits.data();
+        }
+        if (capturable && syf.graph_warm) {
+            if (sy_graph_begin()) {
+                float* r = forward_sycl_body(token, pos, need_logits, true);
+                syf.graph_exec = sy_graph_end();
+                if (syf.graph_exec) {
+                    if (getenv("SWLLM_GRAPH_DEBUG"))
+                        fprintf(stderr, "  [graph] captured at pos=%d (tcap=%d)\n",
+                                pos, syf.graph_tcap);
+                    // Recording does not execute, so run the graph for this token.
+                    sy_graph_launch(syf.graph_exec);
+                    sy_wait();
+                    return r;
+                }
+                if (getenv("SWLLM_GRAPH_DEBUG"))
+                    fprintf(stderr, "  [graph] capture FAILED at pos=%d\n", pos);
+                return forward_sycl_body(token, pos, need_logits, false);
+            }
+            return forward_sycl_body(token, pos, need_logits, false);
+        }
+        if (capturable) syf.graph_warm = true;
+        return forward_sycl_body(token, pos, need_logits, false);
+    }
+#else
+    float* forward_sycl(int token, int pos, bool need_logits) {
+        return forward_sycl_body(token, pos, need_logits, false);
+    }
+#endif
 
     // Sample the next token with the top-k selection running on the GPU:
     // returns <0 when the device-resident path is not active (callers then

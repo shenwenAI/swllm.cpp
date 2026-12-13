@@ -60,6 +60,22 @@ void* sy_weight(const void* host, size_t bytes);    // lazily upload, cached by 
 
 // out[N] = W[N,K] @ x[K]; x,out device fp32; w device in ggml_type.
 void sy_gemv(void* out, const float* x, const void* w, int ggml_type, int N, int K);
+
+// ---- CUDA-graph support --------------------------------------------------
+// Defined in cuda_sy.cu and only referenced from LLM_USE_CUDA builds, so the
+// SYCL and Vulkan backends do not need to provide them. Nothing here changes an
+// existing sy_* signature: forward_sycl is shared by all three backends and two
+// of them cannot be compiled on this machine, so the graph path is additive.
+void  sy_stage_params(int pos, int T);   // write the pinned mirror only
+void  sy_push_params();                  // enqueue its H2D (capturable)
+void  sy_set_graph_tcap(int maxT);       // grid bound for T-dependent kernels
+void  sy_stage_emb(const void* src, size_t bytes);
+void  sy_push_emb(void* dst, size_t bytes);
+void  sy_kv_write(void* kv, const float* k, const float* v, int slot, long MS, int kvd);
+bool  sy_graph_begin();
+void* sy_graph_end();                    // nullptr if capture/instantiate failed
+void  sy_graph_launch(void* exec);
+void  sy_graph_destroy(void* exec);
 // out row r = rmsnorm(in row r) * w[n]; w device fp32 [n], shared across rows.
 void sy_rmsnorm(void* out, const float* in, const float* w, int rows, int n, float eps);
 // in-place l2 normalize rows (FLA eps=1e-6).
