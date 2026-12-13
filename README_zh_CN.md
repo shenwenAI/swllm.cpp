@@ -7,7 +7,7 @@
 
 # swllm.cpp
 
-一个用 C++ 编写的高性能轻量级大语言模型（LLM）推理引擎，支持多平台 GPU 加速（CUDA、ROCm、Intel GPU）和纯 CPU 模式。专为高效的本地 LLM 部署而设计，依赖极少。
+一个用 C++ 编写的高性能轻量级大语言模型（LLM）推理引擎，支持多平台 GPU 加速（CUDA、Vulkan、Intel GPU）和纯 CPU 模式。专为高效的本地 LLM 部署而设计，依赖极少。
 
 [![][license-shield]][license]
 [![][stars-shield]][stars]
@@ -32,7 +32,7 @@
 ## 特性
 
 - **纯 C++ 实现** — 推理无需 Python 依赖
-- **多平台 GPU 加速** — CUDA (NVIDIA)、Intel GPU（SYCL/DPC++，Arc 与核显，基于 oneAPI）；ROCm 规划中
+- **多平台 GPU 加速** — CUDA (NVIDIA)、**Vulkan**（通吃 AMD / Intel 核显与 Arc / NVIDIA，用 g++ 或 clang 就能编，不需要厂商工具链）、Intel GPU（SYCL/DPC++，Arc 与核显，基于 oneAPI）
 - **纯 CPU 模式** — 优化的 AVX2/AVX512 CPU 推理，无需 GPU
 - **单头文件设计** — 头文件库，易于集成
 - **多种模型格式** — 直接支持 HuggingFace 格式和 GGUF（所有量化类型）
@@ -311,6 +311,80 @@ make -j$(sysctl -n hw.ncpu)
    ./swllm -m model.gguf -p "你好，世界！"
    ```
 
+#### Vulkan（AMD / Intel 核显与 Arc / NVIDIA，一套编译通吃）
+
+与其它 GPU 后端最大的区别：**不需要厂商工具链**。只要系统有 Vulkan 加载器，加上编译期用的
+`glslangValidator`（把 GLSL kernel 编成 SPIR-V），用普通的 g++ / clang / MSVC 就能编出来，
+运行时走 ANV（Intel）、RADV（AMD）、NVK（NVIDIA）或 lavapipe（纯软件）都行。
+**AMD 显卡目前推荐用这条路径**，不必等 ROCm/HIP 后端。
+
+**前置要求：**
+- Linux：`libvulkan1` + Vulkan ICD（Debian/Ubuntu `mesa-vulkan-drivers`）、`libvulkan-dev`、`glslang-tools`
+- Windows：装 [Vulkan SDK](https://vulkan.lunarg.com/)（自带 `vulkan-1.lib`、`vulkan.h` 与 `glslangValidator.exe`），显卡驱动自带 ICD
+- 验证设备可见：`vulkaninfo --summary` 能列出你的 GPU
+
+**编译步骤（Linux）：**
+```bash
+sudo apt install libvulkan-dev glslang-tools vulkan-tools
+git clone https://github.com/shenwenAI/swllm.cpp.git
+cd swllm.cpp && mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DGPU_BACKEND=Vulkan
+make -j$(nproc)
+./swllm -m model.gguf --gpu -p "你好，世界！"
+```
+
+**编译步骤（Windows，以 Vulkan SDK + Visual Studio 为例）：**
+```powershell
+# 先把 SDK 加进 PATH，让 glslangValidator.exe 可被找到
+# （装过 Vulkan SDK 后一般会有 $env:VULKAN_SDK；也可用 "x64 Native Tools Command Prompt"）
+cmake .. -DGPU_BACKEND=Vulkan
+cmake --build . --config Release
+```
+如果 CMake 没自动找到头文件/库（报错 "needs the Vulkan headers and loader"），显式指定即可：
+```powershell
+cmake .. -DGPU_BACKEND=Vulkan `
+  -DVulkan_INCLUDE_DIR="$env:VULKAN_SDK\Include" `
+  -DVulkan_LIBRARY="$env:VULKAN_SDK\Lib\vulkan-1.lib"
+```
+
+**实现方式：**和 CUDA 后端一样是「整 token 驻留设备」——权重、激活、KV cache 镜像、
+GatedDeltaNet 递归状态全部放在同一块 storage buffer（arena）里，一个 token 录制成一条
+command buffer，每 token 只同步一次，而不是每次矩阵乘都回主机。核显上 arena 用的是
+host-coherent 内存，CPU 和 GPU 直接共享同一块物理页，连搬运都省了。
+
+设备端支持的权重类型：F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K。
+
+| 环境变量 | 作用 |
+|---|---|
+| `SWLLM_VK_ARENA_MB` | arena 大小（MB，默认 2048）。Qwen3.5-0.8B 实测 BF16 占约 890 MB、Q4_K_M 占约 600 MB，默认值就够；换更大的模型再调高。空间不够时会明确报错并回退，不会静默出乱码 |
+| `SWLLM_VK_DEVICE` | 按设备名子串强制指定 GPU（例如填 `llvmpipe` 可在没有显卡时跑通后端） |
+| `SWLLM_VK_NOSUB` | 置 1 强制走 shared-memory 归约路径 |
+| `SWLLM_VK_CACHE_DIR` | 持久化 `VkPipelineCache` 的目录 |
+
+> **注意：**
+> - 后端启动时会**实测** subgroup 求和是否正确，只有验过才用。Intel Gen8–10（如 UHD 630）驱动上报 32 宽 subgroup，实际 vec4 后端只按 16 车道归约；不做这个检查每个 GEMV 都会静默算错。日志里出现 `reports 32-wide subgroups but fails the reduce check` 说明回退已生效，属正常。
+> - `ctest` 会跑 `test_vulkan`，逐个 kernel 与 CPU 参考实现对拍（含四种 K-quant 的块布局）。
+
+**实测数据 —— Intel UHD 630（CoffeeLake-S GT2）+ i3-9100T（4 核）+ 7.6 GB 内存，Mesa ANV（Vulkan 1.4.354），Qwen3.5-0.8B，`seed 42`，生成 96 token，2 次取中位：**
+
+四个 column 都用同一份代码重新编译，生成 96 token 的速度（tok/s）：
+
+| 权重 | CPU（g++） | CPU（icpx，不走 GPU） | SYCL（icpx） | **Vulkan（g++）** |
+|---|---|---|---|---|
+| BF16（1436 MB） | 3.8 | **11.2** | 10.8 | 9.0 |
+| Q4_K_M（494 MB） | 3.3 | 6.0 | 5.7 | **9.1** |
+
+这台机器能把两件事看得很清楚：
+
+- **BF16 下「编译器」比「核显」影响更大。** 同样的 CPU 代码用 `icpx` 编比 `g++` 快约 3 倍，
+  甚至比两条 GPU 路径都快——因为 batch=1 解码是**内存带宽受限**的，核显又和 i3-9100T 共用同一条
+  内存总线。换成有独立显存的卡（Arc、680M 这类 RDNA2）GPU 列的表现会好得多。
+- **量化权重上 Vulkan 明显胜出**，因为 Q4_K/Q5_K/Q6_K 的 GEMV 真跑在设备上，而 SYCL 后端没有
+  块量化 kernel，这些权重会退回 CPU（5.7 vs 9.1 tok/s）。这正是这个后端存在的意义。
+
+比较时请把编译器固定：`g++` CPU 3.8 → `g++` Vulkan 9.0 是 2.4 倍；SYCL 的 10.8 里有相当一部分
+是 `icpx` 的功劳，而不是 kernel 本身。
+
 #### Linux + AMD GPU (ROCm)
 
 **前置要求：**
@@ -353,7 +427,7 @@ make -j$(sysctl -n hw.ncpu)
    make -j$(nproc)
    ```
 
-   > **状态说明：** ROCm 后端尚未实现，此配置会静默构建为 CPU 引擎。需要 GPU 加速请选择 CUDA 或 Intel SYCL。
+   > **状态说明：** ROCm/HIP 后端尚未实现，此配置会静默构建为 CPU 引擎。AMD 显卡请直接用上面的 **Vulkan** 后端（走 RADV，不需要 ROCm），或选择 CUDA / Intel SYCL。
 
 #### Linux + Intel GPU (Arc/核显)
 

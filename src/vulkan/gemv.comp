@@ -1,0 +1,63 @@
+// out[N] = W[N,K] @ x[K] for the float-ish weight types.
+// Mirrors gemv_kernel<> in src/cuda_sy.cu: one 32-lane segment per output row.
+//
+// Indexed in *words*, not bytes.  The byte-offset helpers in common.glsl cost a
+// shift per access, which blocks strength reduction of the address arithmetic;
+// on Intel's vec4 backend (Gen8-10) that was the difference between ~7.7 and
+// ~12 GB/s of achieved bandwidth.  Weight allocations are 256B aligned and K is
+// even for every real model, so an F16/BF16 row starts on a word boundary and
+// one uint holds two adjacent values -- unpackHalf2x16 for F16 is a single
+// instruction, and BF16 is one shift + bitcast each.
+//
+// off_0 = out (fp32), off_1 = x (fp32), off_2 = w
+// n_a = N, n_b = K, n_c = weight type (0=f32 1=f16 2=bf16)
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.x * 8u + seg_id();
+    uint lane = seg_lane();
+    uint N = pc.n_a, K = pc.n_b, WT = pc.n_c;
+
+    // Clamp rather than return: the shared-memory fallback in seg32_sum needs
+    // every invocation of the workgroup to reach the same barriers.
+    uint crow = min(row, N - 1u);
+    uint xb = pc.off_1 >> 2u;
+    float acc = 0.0;
+
+    if (WT == 0u) {
+        uint wb = (pc.off_2 >> 2u) + crow * K;
+        for (uint k = lane; k < K; k += 32u)
+            acc += bfa.f[wb + k] * bfa.f[xb + k];
+    } else {
+        uint kw = K / 2u;                                     // words per row
+        uint wb = (pc.off_2 >> 2u) + crow * kw;
+        if (WT == 2u) {
+            for (uint j = lane; j < kw; j += 32u) {
+                uint w = bu.u[wb + j];
+                uint i = 2u * j;
+                acc += intBitsToFloat(int(w << 16u)) * bfa.f[xb + i];
+                acc += intBitsToFloat(int(w & 0xFFFF0000u)) * bfa.f[xb + i + 1u];
+            }
+        } else {
+            for (uint j = lane; j < kw; j += 32u) {
+                vec2 h = unpackHalf2x16(bu.u[wb + j]);
+                uint i = 2u * j;
+                acc += h.x * bfa.f[xb + i] + h.y * bfa.f[xb + i + 1u];
+            }
+        }
+        if ((K & 1u) != 0u && lane == 0u) {                   // odd-K tail
+            uint b = pc.off_2 + crow * K * 2u + (K - 1u) * 2u;
+            acc += (WT == 2u ? bf16tof(ld16(b)) : f16tof(ld16(b))) * bfa.f[xb + K - 1u];
+        }
+    }
+
+    acc = seg32_sum(acc);
+    if (lane == 0u && row < N) stF(pc.off_0 + row * 4u, acc);
+}

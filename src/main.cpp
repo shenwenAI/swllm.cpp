@@ -78,12 +78,12 @@ static std::string get_cpu_name() {
 // Print CPU and GPU hardware information to stderr.
 static void print_hardware_info() {
     fprintf(stderr, "CPU:  %s\n", get_cpu_name().c_str());
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_VULKAN)
     sycl_print_gpu_info();
 #elif defined(LLM_USE_CUDA)
     cuda_print_gpu_info();
 #else
-    fprintf(stderr, "GPU:  (not available - rebuild with -DLLM_CUDA=ON or -DGPU_BACKEND=SYCL to enable)\n");
+    fprintf(stderr, "GPU:  (not available - rebuild with -DLLM_CUDA=ON, -DGPU_BACKEND=SYCL or -DGPU_BACKEND=Vulkan)\n");
 #endif
 }
 
@@ -518,12 +518,19 @@ int main(int argc, char** argv) {
     // Check GPU support
     Backend backend = Backend::CPU;
     if (cfg.use_gpu) {
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL)
         if (sycl_ready() || sycl_backend_init()) {
             backend = Backend::SYCL;
             fprintf(stderr, "Using SYCL GPU backend: %s\n", sycl_device_name());
         } else {
             fprintf(stderr, "Warning: No usable SYCL GPU found. Falling back to CPU.\n");
+        }
+#elif defined(LLM_USE_VULKAN)
+        if (sycl_ready() || sycl_backend_init()) {
+            backend = Backend::VULKAN;
+            fprintf(stderr, "Using Vulkan GPU backend: %s\n", sycl_device_name());
+        } else {
+            fprintf(stderr, "Warning: No usable Vulkan GPU found. Falling back to CPU.\n");
         }
 #elif defined(LLM_USE_CUDA)
         if (cuda_check_gpu()) {
@@ -585,7 +592,7 @@ int main(int argc, char** argv) {
                 use_chat_template, cfg.no_thinking);
     }
 
-#ifdef LLM_USE_SYCL
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_VULKAN)
     sycl_backend_free();
 #endif
     return 0;

@@ -1,0 +1,26 @@
+// out[h][d] = sum_t scores[h][t] * kv_v[t][kvh][d]
+// Port of attn_av_kernel from src/cuda_sy.cu (one lane per output element).
+//
+// off_0 = out, off_1 = scores, off_2 = kv_v
+// n_a = nheads, n_b = kv_mul, n_c = head_dim, n_d = kv_dim, n_e = T
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint nh = pc.n_a, hd = pc.n_c, T = pc.n_e;
+    uint n = nh * hd;
+    if (j >= n) return;
+    uint hd_i = j % hd, h = j / hd;
+
+    uint scb = pc.off_1 + h * T * 4u;
+    uint vbb = pc.off_2 + ((h / pc.n_b) * hd + hd_i) * 4u;
+    uint kvd = pc.n_d;
+
+    float acc = 0.0;
+    for (uint t = 0u; t < T; t++)
+        acc += ldF(scb + t * 4u) * ldF(vbb + t * kvd * 4u);
+    stF(pc.off_0 + j * 4u, acc);
+}

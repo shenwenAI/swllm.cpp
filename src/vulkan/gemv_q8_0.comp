@@ -1,0 +1,36 @@
+// Q8_0 GEMV: 32-element blocks of {fp16 d; int8 qs[32]} = 34 bytes.
+// Mirrors gemv_q8_0_kernel in src/cuda_sy.cu (layout verified against the
+// fused CPU kernel in tensor.h).  One 32-lane segment per output row; lane t
+// owns element t of every block, so the block's 32 int8 values map exactly
+// onto the 32 lanes.
+//
+// off_0 = out, off_1 = x, off_2 = w    n_a = N, n_b = K
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.x * 8u + seg_id();
+    uint lane = seg_lane();
+    uint N = pc.n_a, K = pc.n_b;
+    uint crow = min(row, N - 1u);
+    uint nb = K / 32u;
+    uint wrow = pc.off_2 + crow * nb * 34u;
+
+    // Every lane reads element `lane` of EVERY block: the 32 lanes then touch
+    // bytes 2..33 of a block, which is one contiguous 32-byte run (coalesced).
+    float acc = 0.0;
+    for (uint s = 0u; s < nb; s++) {
+        uint blk = wrow + s * 34u;
+        float d = f16tof(ld16(blk));
+        acc += d * float(sd8(blk + 2u + lane)) * ldF(pc.off_1 + (s * 32u + lane) * 4u);
+    }
+
+    acc = seg32_sum(acc);
+    if (lane == 0u && row < N) stF(pc.off_0 + row * 4u, acc);
+}

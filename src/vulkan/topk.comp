@@ -1,0 +1,77 @@
+// Sampler top-k support, mirroring block_max_kernel / global_max_kernel /
+// hist_kernel / gather_topk_kernel in src/cuda_sy.cu.
+//
+// One module, four modes, local_size 32 so the first two can use a single
+// 32-lane segment reduce; everything iterates with a stride so the host can
+// pick any grid size.
+//
+// mode 0 block_max : off_0=gmax off_1=logits  n_a=V  (grid.x = ceil(V/256))
+// mode 1 global_max: off_0=gmax off_1=dmax    n_a=ngroups  (grid.x = 1)
+// mode 2 hist      : off_0=bins off_1=dmax off_2=logits  n_a=V
+// mode 3 gather    : off_0=n off_1=ids off_2=vals off_3=logits
+//                    n_a=V n_b=cap fl_a=threshold
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#include "common.glsl"
+
+#define SY_BINS 4096u
+#define SY_SPAN 160.0
+
+void main() {
+    uint mode = pc.n_c;
+    uint stride = gl_NumWorkGroups.x * 32u;
+    uint lane = seg_lane();
+
+    if (mode == 0u) {
+        // Each group owns 256 consecutive logits; the host launches ceil(V/256)
+        // groups so a group is always fully responsible for its slice.
+        uint g = gl_WorkGroupID.x;
+        uint V = pc.n_a;
+        uint base = g * 256u;
+        float v = -1e30;
+        for (uint i = base + lane; i < base + 256u; i += 32u)
+            if (i < V) v = max(v, ldF(pc.off_1 + i * 4u));
+        v = seg32_max(v);
+        if (lane == 0u) stF(pc.off_0 + g * 4u, v);
+    } else if (mode == 1u) {
+        uint ng = pc.n_a;
+        float v = -1e30;
+        for (uint i = gl_GlobalInvocationID.x; i < ng; i += stride)
+            v = max(v, ldF(pc.off_0 + i * 4u));
+        v = seg32_max(v);
+        if (lane == 0u) {
+            // Cross-group combine: with grid.x > 1 the host would need atomics,
+            // so the backend always dispatches this mode with grid.x = 1.
+            stF(pc.off_1, v);
+        }
+    } else if (mode == 2u) {
+        uint V = pc.n_a;
+        float hi = ldF(pc.off_1);
+        float lo_edge = hi - SY_SPAN;
+        for (uint e = gl_GlobalInvocationID.x; e < V; e += stride) {
+            float x = ldF(pc.off_2 + e * 4u);
+            if (x >= lo_edge) {
+                uint b = uint((x - lo_edge) / SY_SPAN * SY_BINS);
+                b = min(b, SY_BINS - 1u);
+                atomicAdd(bu.u[(pc.off_0 >> 2u) + b], 1u);
+            }
+        }
+    } else {
+        uint V = pc.n_a, cap = pc.n_b;
+        for (uint e = gl_GlobalInvocationID.x; e < V; e += stride) {
+            float x = ldF(pc.off_3 + e * 4u);
+            if (x >= pc.fl_a) {
+                uint pos = atomicAdd(bu.u[pc.off_0 >> 2u], 1u);
+                if (pos < cap) {
+                    bu.u[(pc.off_1 >> 2u) + pos] = e;
+                    stF(pc.off_2 + pos * 4u, x);
+                }
+            }
+        }
+    }
+}

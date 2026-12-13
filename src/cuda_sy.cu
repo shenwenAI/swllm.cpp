@@ -370,7 +370,10 @@ __global__ void gemv_q8_0_kernel(float* __restrict__ out, const float* __restric
     const int nb = K / 32;
     const uint8_t* wrow = w + (size_t)row * nb * 34;
     float acc = 0.0f;
-    for (int s = threadIdx.x; s < nb; s += 32) {
+    // Each lane reads element threadIdx.x of every block.  Stepping the block
+    // loop by 32 instead would read a single element per block and silently
+    // drop the other 31 (caught by tests/test_vulkan.cpp on the Vulkan port).
+    for (int s = 0; s < nb; s++) {
         const uint8_t* blk = wrow + (size_t)s * 34;
         const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
         acc += d * (float)(signed char)blk[2 + threadIdx.x] * x[(size_t)s * 32 + threadIdx.x];
@@ -382,8 +385,15 @@ __global__ void gemv_q8_0_kernel(float* __restrict__ out, const float* __restric
 }
 
 // Q4_K: {d,dmin f16; scales[12]; qs[128]} = 144B / 256 elems.
-// Element e: sub-block is=e/32; byte=e/2; low nibble=even e.
-// Lane owns e = lane*8 .. +7 (never spans sub-blocks).
+//
+// Canonical GGML packing (llama.cpp quantize_row_q4_K_ref) pairs element l with
+// element l+32 inside one byte -- NOT l with l+1 as in Q4_0:
+//     q[l] = L[j + l] | (L[j + l + 32] << 4)
+// so element e lives at byte (e/64)*32 + (e%32), high nibble when (e%64) >= 32.
+// The previous version read byte e/2 with the even/odd pairing, which silently
+// permutes every nibble in the block.  Verified against tensor.h's
+// dequantize_q4_k by tests/test_vulkan.cpp.
+// Lane owns e = lane*8 .. +7, which stays inside one sub-block and one nibble-half.
 __device__ __forceinline__ void q4k_sc_min(const uint8_t* sc, int is,
                                            float d, float dm, float& d1, float& m1) {
     if (is < 4) {
@@ -400,22 +410,21 @@ __global__ void gemv_q4_k_kernel(float* __restrict__ out, const float* __restric
     if (row >= N) return;
     const int nb = K / 256;
     const uint8_t* wrow = w + (size_t)row * nb * 144;
+    const int e0 = threadIdx.x * 8;
+    const int qoff = (e0 / 64) * 32 + (e0 % 32);
+    const int nsh = ((e0 % 64) < 32) ? 0 : 4;
     float acc = 0.0f;
     for (int p = 0; p < nb; p++) {
         const uint8_t* blk = wrow + (size_t)p * 144;
         const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk));
         const float dm = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 2));
         float d1, m1;
-        q4k_sc_min(blk + 4, threadIdx.x / 4, d, dm, d1, m1);
-        const uint8_t* qs = blk + 16;
-        const int e0 = threadIdx.x * 8;
+        q4k_sc_min(blk + 4, e0 / 32, d, dm, d1, m1);
+        const uint8_t* qs = blk + 16 + qoff;
         const float* xb = x + (size_t)p * 256 + e0;
         #pragma unroll
-        for (int i = 0; i < 8; i += 2) {
-            const uint8_t b = qs[(e0 + i) >> 1];
-            acc += (d1 * (float)(b & 0xF) - m1) * xb[i];
-            acc += (d1 * (float)(b >> 4) - m1) * xb[i + 1];
-        }
+        for (int i = 0; i < 8; i++)
+            acc += (d1 * (float)((qs[i] >> nsh) & 0xF) - m1) * xb[i];
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
@@ -424,32 +433,35 @@ __global__ void gemv_q4_k_kernel(float* __restrict__ out, const float* __restric
 }
 
 // Q6_K: {ql[128]; qh[64]; int8 sc[16]; d f16} = 210B / 256 elems.
-// e: m=e&127, g=e>>7. ql byte g*64 + m%64, low nib if m<64 else high.
-// qh byte g*32 + (m&31), shift (m/32)*2. sc idx g*16 + (m&31)/16 + (m/32)*2.
+// Canonical layout, for element e: h=e/128, r=e%128, p=r/32, l=r%32
+//   ql byte 64h + (p&1)*32 + l, low nibble for p<2, high for p>=2
+//   qh byte 32h + l, 2 bits at shift 2p
+//   sc index 8h + l/16 + 2p   (signed, shared by 16 consecutive elements)
+// (The old m=e&127 / byte m%64 form used the Q4_0 adjacent-pair reading.)
 __global__ void gemv_q6_k_kernel(float* __restrict__ out, const float* __restrict__ x,
                                  const uint8_t* __restrict__ w, int N, int K) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     const int nb = K / 256;
     const uint8_t* wrow = w + (size_t)row * nb * 210;
+    const int e0 = threadIdx.x * 8;
+    const int h = e0 / 128, r = e0 % 128, pp = r / 32, l0 = r % 32;
+    const int qoff = h * 64 + (pp & 1) * 32 + l0;
+    const int nsh = (pp >= 2) ? 4 : 0;
+    const int hoff = h * 32 + l0;
+    const int hsh = pp * 2;
+    const int sidx = h * 8 + l0 / 16 + 2 * pp;
     float acc = 0.0f;
     for (int p = 0; p < nb; p++) {
         const uint8_t* blk = wrow + (size_t)p * 210;
-        const uint8_t* ql = blk;
-        const uint8_t* qh = blk + 128;
-        const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
         const float d = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 208));
-        const float* xb = x + (size_t)p * 256 + threadIdx.x * 8;
+        const float sc = (float)reinterpret_cast<const int8_t*>(blk + 192)[sidx];
+        const float* xb = x + (size_t)p * 256 + e0;
         #pragma unroll
         for (int i = 0; i < 8; i++) {
-            const int e = threadIdx.x * 8 + i;
-            const int m = e & 127, g = e >> 7;
-            const uint8_t lb = ql[g * 64 + (m % 64)];
-            const int nib = (m < 64) ? (lb & 0xF) : (lb >> 4);
-            const uint8_t hb = qh[g * 32 + (m & 31)];
-            const int q6 = nib | ((int)((hb >> ((m / 32) * 2)) & 3) << 4);
-            acc += d * (float)sc[g * 16 + (m & 31) / 16 + (m / 32) * 2]
-                         * (float)(q6 - 32) * xb[i];
+            int q = (blk[qoff + i] >> nsh) & 0xF;
+            q |= ((int)((blk[128 + hoff + i] >> hsh) & 3) << 4);
+            acc += d * sc * (float)(q - 32) * xb[i];
         }
     }
     #pragma unroll
@@ -469,10 +481,14 @@ __global__ void gemv_q5_k_kernel(float* __restrict__ out, const float* __restric
     if (row >= N) return;
     const int nb = K / 256;
     const uint8_t* wrow = w + (size_t)row * nb * 176;
+    // Same l / l+32 nibble pairing as Q4_K above; the 5th bit in qh was already
+    // indexed correctly (byte e%32, bit 2*(e/64) + (e%64)/32).
     const int e0 = threadIdx.x * 8;
-    const int sub = e0 / 32, jj = e0 / 64, hi = (e0 / 32) & 1;
-    const unsigned mask = ((hi ? 2u : 1u)) << (jj * 2);
-    const int l0 = e0 & 31;
+    const int sub = e0 / 32, jj = e0 / 64, hi = (e0 % 64) / 32;
+    const unsigned mask = (hi ? 2u : 1u) << (jj * 2);
+    const int l0 = e0 % 32;
+    const int qoff = jj * 32 + l0;
+    const int nsh = (e0 % 64) < 32 ? 0 : 4;
     float acc = 0.0f;
     for (int p = 0; p < nb; p++) {
         const uint8_t* blk = wrow + (size_t)p * 176;
@@ -480,17 +496,14 @@ __global__ void gemv_q5_k_kernel(float* __restrict__ out, const float* __restric
         const float dm = fp16_d(*reinterpret_cast<const unsigned short*>(blk + 2));
         float d1, m1;
         q4k_sc_min(blk + 4, sub, d, dm, d1, m1);
-        const uint8_t* qs = blk + 48;   // ql
-        const uint8_t* qh = blk + 16;
+        const uint8_t* qs = blk + 48 + qoff;   // 4 low bits
+        const uint8_t* qh = blk + 16 + l0;     // 5th bit
         const float* xb = x + (size_t)p * 256 + e0;
         #pragma unroll
-        for (int i = 0; i < 8; i += 2) {
-            const uint8_t b = qs[(e0 + i) >> 1];
-            const int l = l0 + i;
-            const int q_lo = (b & 0xF) + ((qh[l] & mask) ? 16 : 0);
-            const int q_hi = (b >> 4)  + ((qh[l + 1] & mask) ? 16 : 0);
-            acc += (d1 * (float)q_lo - m1) * xb[i];
-            acc += (d1 * (float)q_hi - m1) * xb[i + 1];
+        for (int i = 0; i < 8; i++) {
+            int q = (qs[i] >> nsh) & 0xF;
+            if (qh[i] & mask) q += 16;
+            acc += (d1 * (float)q - m1) * xb[i];
         }
     }
     #pragma unroll

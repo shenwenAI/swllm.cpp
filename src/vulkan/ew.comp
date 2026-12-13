@@ -1,0 +1,50 @@
+// Elementwise / pointwise ops, one pipeline with a mode switch.
+// Port of the ew_* kernels in src/cuda_sy.cu.  n_a is always the element count.
+// Word-indexed (see gemv.comp): these run ~15 times per token.
+//
+//  mode 0 add        off_0=out off_1=a off_2=b          out = a + b
+//  mode 1 bias_add   off_0=a     off_1=bias             a[i] += bias[i % n_c]
+//  mode 2 mul_rows   off_0=a     off_1=w  n_c=cols      a[i] *= w[i % cols]
+//  mode 3 gate_sig   off_0=y     off_1=g                y *= sigmoid(g)
+//  mode 4 gate_silu  off_0=y     off_1=g                y *= silu(g)
+//  mode 5 silu_mul   off_0=a     off_1=b                a = silu(a) * b
+//  mode 6 sigmoid    off_0=a                            a = sigmoid(a)
+//  mode 7 softplus   off_0=a                            a = log1p(exp(a))
+//  mode 8 neg_exp    off_0=g     off_1=a_log            g = -exp(a_log) * g
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = pc.n_a;
+    if (i >= n) return;
+    uint mode = pc.n_b;
+    uint cols = pc.n_c;
+
+    uint a = (pc.off_0 >> 2u) + i;
+    uint b = (pc.off_1 >> 2u) + i;
+    uint c = (pc.off_2 >> 2u) + i;
+
+    if (mode == 0u) {
+        bfa.f[a] = bfa.f[b] + bfa.f[c];
+    } else if (mode == 1u) {
+        bfa.f[a] += bfa.f[(pc.off_1 >> 2u) + (i % cols)];
+    } else if (mode == 2u) {
+        bfa.f[a] *= bfa.f[(pc.off_1 >> 2u) + (i % cols)];
+    } else if (mode == 3u) {
+        bfa.f[a] *= fast_sigmoid(bfa.f[b]);
+    } else if (mode == 4u) {
+        bfa.f[a] *= fast_silu(bfa.f[b]);
+    } else if (mode == 5u) {
+        bfa.f[a] = fast_silu(bfa.f[a]) * bfa.f[b];
+    } else if (mode == 6u) {
+        bfa.f[a] = fast_sigmoid(bfa.f[a]);
+    } else if (mode == 7u) {
+        float x = bfa.f[a];
+        bfa.f[a] = x > 20.0 ? x : log(1.0 + exp(x));
+    } else {
+        bfa.f[a] = -exp(bfa.f[b]) * bfa.f[a];
+    }
+}

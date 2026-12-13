@@ -8,7 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Options
 option(LLM_CUDA "Enable CUDA GPU support" OFF)
 option(LLM_OPENMP "Enable OpenMP parallelization" ON)
-set(GPU_BACKEND "CPU" CACHE STRING "GPU backend: CPU|CUDA|SYCL")
+set(GPU_BACKEND "CPU" CACHE STRING "GPU backend: CPU|CUDA|SYCL|Vulkan")
 
 # Map GPU_BACKEND onto the legacy LLM_CUDA option
 if(GPU_BACKEND STREQUAL "CUDA")
@@ -105,6 +105,42 @@ if(GPU_BACKEND STREQUAL "SYCL")
     message(STATUS "SYCL backend enabled (compiler: ${CMAKE_CXX_COMPILER})")
 endif()
 
+# Vulkan (portable GPU backend: Intel iGPU/ARC, AMD, NVIDIA via ANV/RADV/NVK)
+if(GPU_BACKEND STREQUAL "Vulkan")
+    find_path(Vulkan_INCLUDE_DIR vulkan/vulkan.h
+              HINTS $ENV{VULKAN_SDK}/include /usr/include /usr/local/include)
+    find_library(Vulkan_LIBRARY NAMES vulkan vulkan-1
+                 HINTS $ENV{VULKAN_SDK}/lib)
+    if(NOT Vulkan_LIBRARY)
+        # Many distros ship the runtime only as libvulkan.so.1 with no dev
+        # symlink; linking against the soname directly is fine for us.
+        find_file(Vulkan_LIBRARY NAMES libvulkan.so.1 libvulkan.so.1.3 libvulkan.so
+                  HINTS /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib
+                        $ENV{VULKAN_SDK}/lib)
+    endif()
+    if(NOT Vulkan_INCLUDE_DIR OR NOT Vulkan_LIBRARY)
+        message(FATAL_ERROR
+            "GPU_BACKEND=Vulkan needs the Vulkan headers and loader.\n"
+            "  Debian/Ubuntu : apt install libvulkan-dev glslang-tools\n"
+            "  Fedora        : dnf install vulkan-headers glslang")
+    endif()
+    message(STATUS "Vulkan backend: headers ${Vulkan_INCLUDE_DIR}, loader ${Vulkan_LIBRARY}")
+
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/VulkanShaders.cmake)
+    vk_add_shader_header(VK_SHADERS_HEADER
+        gemv.comp gemv_q8_0.comp gemv_q4_k.comp gemv_q5_k.comp gemv_q6_k.comp
+        rmsnorm.comp ew.comp rope.comp attn_scores.comp attn_softmax.comp
+        attn_av.comp conv_gdn.comp gdn.comp gather.comp topk.comp
+        subgroup_probe.comp copy.comp)
+
+    target_compile_definitions(swllm PRIVATE LLM_USE_VULKAN)
+    target_sources(swllm PRIVATE src/vulkan_sy.cpp)
+    target_include_directories(swllm PRIVATE ${Vulkan_INCLUDE_DIR}
+                                 ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(swllm PRIVATE ${Vulkan_LIBRARY})
+    add_dependencies(swllm vk_shaders)
+endif()
+
 # Math library on Linux
 if(UNIX AND NOT APPLE)
     target_link_libraries(swllm PRIVATE m)
@@ -123,6 +159,19 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(test_gguf PRIVATE m)
 endif()
 add_test(NAME test_gguf COMMAND test_gguf)
+
+if(GPU_BACKEND STREQUAL "Vulkan")
+    add_executable(test_vulkan tests/test_vulkan.cpp src/vulkan_sy.cpp)
+    target_include_directories(test_vulkan PRIVATE src ${Vulkan_INCLUDE_DIR}
+                                 ${CMAKE_CURRENT_BINARY_DIR})
+    target_compile_definitions(test_vulkan PRIVATE LLM_USE_VULKAN)
+    target_link_libraries(test_vulkan PRIVATE ${Vulkan_LIBRARY})
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_vulkan PRIVATE m)
+    endif()
+    add_dependencies(test_vulkan vk_shaders)
+    add_test(NAME test_vulkan COMMAND test_vulkan)
+endif()
 
 if(LLM_CUDA)
     add_executable(test_gpu tests/test_gpu.cu src/cuda_kernels.cu)

@@ -1,0 +1,27 @@
+// Depthwise causal conv1d over the full mixed_qkv vector + SiLU, in place.
+// Port of conv_gdn_kernel from src/cuda_sy.cu: one lane per channel, the
+// rolling state row [width] is shifted left and the new value appended.
+//
+// off_0 = qkv, off_1 = state [channels][width], off_2 = conv weights [channels][width]
+// n_a = channels, n_b = width
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint channels = pc.n_a, width = pc.n_b;
+    if (d >= channels) return;
+
+    uint csb = pc.off_1 + d * width * 4u;
+    for (uint w = 0u; w + 1u < width; w++)
+        stF(csb + w * 4u, ldF(csb + (w + 1u) * 4u));
+    stF(csb + (width - 1u) * 4u, ldF(pc.off_0 + d * 4u));
+
+    uint cwb = pc.off_2 + d * width * 4u;
+    float acc = 0.0;
+    for (uint w = 0u; w < width; w++)
+        acc += ldF(cwb + w * 4u) * ldF(csb + w * 4u);
+    stF(pc.off_0 + d * 4u, fast_silu(acc));
+}

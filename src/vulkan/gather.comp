@@ -1,0 +1,17 @@
+// Repeat-interleave rows: dst[h*cols + c] = src[(h/ratio)*cols + c].
+// Used to expand GQA key/query heads to value-head layout.
+// Port of gather_kernel from src/cuda_sy.cu.
+//
+// off_0 = dst, off_1 = src    n_a = cols, n_b = ratio, n_c = n (dst elements)
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_c) return;
+    uint cols = pc.n_a;
+    uint j = i % cols, h = i / cols;
+    stF(pc.off_0 + i * 4u, ldF(pc.off_1 + ((h / pc.n_b) * cols + j) * 4u));
+}

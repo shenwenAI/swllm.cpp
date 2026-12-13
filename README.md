@@ -7,7 +7,7 @@
 
 # swllm.cpp
 
-A lightweight, high-performance LLM (Large Language Model) inference engine written in C++ with multi-platform GPU acceleration (CUDA, ROCm, Intel GPU) and CPU-only support. Designed for efficient local deployment of LLMs with minimal dependencies.
+A lightweight, high-performance LLM (Large Language Model) inference engine written in C++ with multi-platform GPU acceleration (CUDA, Vulkan, Intel GPU) and CPU-only support. Designed for efficient local deployment of LLMs with minimal dependencies.
 
 [![][license-shield]][license]
 [![][stars-shield]][stars]
@@ -32,7 +32,7 @@ A lightweight, high-performance LLM (Large Language Model) inference engine writ
 ## Features
 
 - **Pure C++ Implementation** — No Python dependencies required for inference
-- **Multi-Platform GPU Acceleration** — CUDA (NVIDIA) and Intel GPU via SYCL/DPC++ (Arc & iGPU, oneAPI); ROCm planned
+- **Multi-Platform GPU Acceleration** — CUDA (NVIDIA), **Vulkan** (any vendor: AMD, Intel iGPU/Arc, NVIDIA — builds with plain g++/clang, no vendor toolkit), and Intel GPU via SYCL/DPC++ (Arc & iGPU, oneAPI)
 - **CPU-Only Mode** — Optimized AVX2/AVX512 CPU inference without GPU
 - **Single Header Design** — Header-only library for easy integration
 - **Multiple Model Formats** — Direct HuggingFace format & GGUF support (all quantization types)
@@ -111,6 +111,76 @@ cmake .. -DCMAKE_BUILD_TYPE=Release -DGPU_BACKEND=CUDA
 make -j$(nproc)
 ```
 
+#### Build with Vulkan (AMD · Intel iGPU/Arc · NVIDIA)
+
+One backend for every vendor. Unlike the CUDA and SYCL builds it needs **no vendor
+toolkit** — a Vulkan loader plus `glslangValidator` (used at build time to compile the
+GLSL kernels to SPIR-V) is enough, so it compiles with plain g++/clang and then runs on
+ANV (Intel), RADV (AMD), NVK (NVIDIA) or lavapipe (software).
+
+```bash
+# Debian/Ubuntu prerequisites
+sudo apt install libvulkan-dev glslang-tools vulkan-tools
+# Fedora: sudo dnf install vulkan-headers glslang
+# Khronos SDK: source $VULKAN_SDK/setup_env.sh so glslangValidator is on PATH
+
+git clone https://github.com/shenwenAI/swllm.cpp.git
+cd swllm.cpp
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DGPU_BACKEND=Vulkan
+make -j$(nproc)
+
+./swllm -m model.gguf --gpu -p "Hello"
+```
+
+On Windows, install the Khronos Vulkan SDK and configure from a developer prompt —
+`glslangValidator.exe`, the headers and `vulkan-1.lib` are all in there. If CMake does not
+find them on its own, pass `-DVulkan_INCLUDE_DIR=%VULKAN_SDK%\Include` and
+`-DVulkan_LIBRARY=%VULKAN_SDK%\Lib\vulkan-1.lib`.
+
+The forward pass is fully device-resident, like the CUDA backend: weights, activations,
+the KV-cache mirror and the GatedDeltaNet recurrent states all live in one storage buffer
+(the "arena"), a token is recorded into a single command buffer, and the host synchronises
+once per token instead of once per matmul. On integrated GPUs the arena is host-coherent
+memory, so CPU and GPU share it with no staging copies at all.
+
+Device-side weight types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.
+
+| Environment variable | Effect |
+|----------------------|--------|
+| `SWLLM_VK_ARENA_MB`  | Arena size in MB (default 2048). Qwen3.5-0.8B uses ~890 MB for BF16 and ~600 MB for Q4_K_M, so the default is enough; raise it for bigger models. On exhaustion the device pipeline reports it and falls back instead of producing noise. |
+| `SWLLM_VK_DEVICE`    | Substring match against the device name to force a specific GPU (e.g. `llvmpipe` to exercise the backend with no GPU). |
+| `SWLLM_VK_NOSUB`     | `1` forces the shared-memory reduction path (used to isolate subgroup bugs). |
+| `SWLLM_VK_CACHE_DIR` | Directory for the persisted `VkPipelineCache`. |
+
+> **Notes:**
+> - Check a Vulkan device is visible first: `vulkaninfo --summary` should list your GPU.
+> - **AMD GPUs: this is the working GPU path today** — the ROCm/HIP backend below is still unimplemented.
+> - The backend probes subgroup arithmetic at startup and only uses it if the hardware answers correctly. Intel Gen8–10 (e.g. UHD 630) reports 32-wide subgroups but its vec4 driver backend reduces over just 16 lanes; without that check every GEMV would be silently wrong. If you see `reports 32-wide subgroups but fails the reduce check` in the log, that fallback is active and expected.
+> - Tests: `ctest` runs `test_vulkan`, which cross-checks every kernel (including all four K-quant block layouts) against the CPU reference implementations.
+
+**Measured — Intel UHD 630 (CoffeeLake-S GT2) on an i3-9100T, 4 cores, 7.6 GB RAM, Mesa ANV (Vulkan 1.4.354), Qwen3.5-0.8B, `seed 42`, 96 tokens, median of 2 runs:**
+
+All columns rebuilt from one tree; generation speed in tok/s:
+
+| weights | CPU (g++) | CPU (icpx, GPU unused) | SYCL (icpx) | **Vulkan (g++)** |
+|---|---|---|---|---|
+| BF16 (1436 MB) | 3.8 | **11.2** | 10.8 | 9.0 |
+| Q4_K_M (494 MB) | 3.3 | 6.0 | 5.7 | **9.1** |
+
+Two things this box makes visible:
+
+- **For BF16 the compiler matters more than the iGPU.** The same CPU code built with `icpx`
+  runs ~3x faster than with `g++` and beats both GPU paths, because batch-1 decode is
+  memory-bandwidth bound and the iGPU shares the i3-9100T's RAM bus. On hardware with
+  dedicated VRAM (Arc, RDNA2 such as a 680M) the GPU columns scale much better.
+- **Vulkan wins decisively on quantized weights**, because Q4_K/Q5_K/Q6_K GEMV runs on the
+  device while the SYCL backend has no block-quantized kernel and falls back to the CPU
+  (9.1 vs 5.7 tok/s). That case is largely why this backend exists.
+
+Compare builds with the compiler held fixed: `g++` CPU 3.8 → `g++` Vulkan 9.0 is 2.4x.
+SYCL's 10.8 includes an `icpx` effect, not just its kernels'.
+
 #### Build with ROCm (AMD GPU)
 
 ```bash
@@ -126,7 +196,7 @@ cmake .. -DCMAKE_BUILD_TYPE=Release -DGPU_BACKEND=ROCm \
 make -j$(nproc)
 ```
 
-> **Status:** the ROCm backend is not implemented yet — this configuration silently builds the CPU engine. Use the CUDA or Intel SYCL build for GPU acceleration.
+> **Status:** the ROCm/HIP backend is not implemented yet — this configuration silently builds the CPU engine. For AMD GPUs use the **Vulkan** build above; it runs on RADV with no extra toolkit.
 
 #### Build with Intel GPU (Arc, iGPU)
 

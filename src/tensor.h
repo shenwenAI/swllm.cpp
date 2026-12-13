@@ -517,6 +517,7 @@ enum class Backend {
     CPU,
     CUDA,
     SYCL,
+    VULKAN,
 };
 
 inline const char* backend_name(Backend b) {
@@ -524,11 +525,12 @@ inline const char* backend_name(Backend b) {
         case Backend::CPU: return "CPU";
         case Backend::CUDA: return "CUDA";
         case Backend::SYCL: return "SYCL";
+        case Backend::VULKAN: return "Vulkan";
     }
     return "unknown";
 }
 
-#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA)
+#if defined(LLM_USE_SYCL) || defined(LLM_USE_CUDA) || defined(LLM_USE_VULKAN)
 #include "sycl_kernels.hpp"
 #endif
 

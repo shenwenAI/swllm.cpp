@@ -1,0 +1,33 @@
+// scores[h][t] = dot(q[h], kv_k[t][kvh]) * scale, one 32-lane segment per
+// (head, position) pair.  Port of attn_scores_kernel from src/cuda_sy.cu.
+//
+// off_0 = scores, off_1 = q, off_2 = kv_k
+// n_a = nheads, n_b = T, n_c = head_dim, n_d = kv_dim, n_e = kv_mul, fl_a = scale
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define USE_SUBGROUPS 1
+layout(local_size_x = 256, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint g = gl_WorkGroupID.x * 8u + seg_id();
+    uint lane = seg_lane();
+    uint nh = pc.n_a, T = pc.n_b, hd = pc.n_c, kvd = pc.n_d, mul = pc.n_e;
+    uint total = nh * T;
+    uint cg = min(g, total - 1u);
+    uint t = cg % T, h = cg / T;
+
+    uint qb = pc.off_1 + h * hd * 4u;
+    uint kb = pc.off_2 + (t * kvd + (h / mul) * hd) * 4u;
+
+    float acc = 0.0;
+    for (uint d = lane; d < hd; d += 32u)
+        acc += ldF(qb + d * 4u) * ldF(kb + d * 4u);
+
+    acc = seg32_sum(acc);
+    if (lane == 0u && g < total)
+        stF(pc.off_0 + g * 4u, acc * pc.fl_a);
+}

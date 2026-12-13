@@ -1,0 +1,32 @@
+// neox-style partial rope applied to q rows then k rows in one dispatch.
+// Port of rope_kernel from src/cuda_sy.cu.
+//
+// off_0 = q, off_1 = k, off_2 = freqs (device fp32 [rot/2])
+// n_a = hq, n_b = hk, n_c = head_dim, n_d = hw (rot/2), n_e = pos
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128, local_size_z = 1) in;
+#include "common.glsl"
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint hq = pc.n_a, hk = pc.n_b, hd = pc.n_c, hw = pc.n_d;
+    uint total = (hq + hk) * hw;
+    if (idx >= total) return;
+
+    uint ob, head, i;
+    if (idx < hq * hw) {
+        ob = pc.off_0; head = idx / hw; i = idx % hw;
+    } else {
+        ob = pc.off_1;
+        uint o = idx - hq * hw;
+        head = o / hw; i = o % hw;
+    }
+    uint rb = ob + head * hd * 4u;
+    float ang = float(pc.n_e) * ldF(pc.off_2 + i * 4u);
+    float c = cos(ang), s = sin(ang);
+    float x0 = ldF(rb + i * 4u);
+    float x1 = ldF(rb + (i + hw) * 4u);
+    stF(rb + i * 4u, x0 * c - x1 * s);
+    stF(rb + (i + hw) * 4u, x1 * c + x0 * s);
+}
